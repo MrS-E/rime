@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(cond) do {						\
 	if (!(cond)) {							\
@@ -344,6 +346,91 @@ out:
 	return ret;
 }
 
+static int test_opposite_scope_unreadable(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char corrupt_global[PATH_MAX];
+	char dir_global[PATH_MAX];
+	struct rime_paths global_paths;
+	struct rime_db *global_db = NULL;
+	struct rime_db *opp = NULL;
+	struct rime_db_app conflict = { 0 };
+	bool found = false;
+	bool chmod_applied = false;
+	struct rime_db_app global_app = {
+		.token = "firefox",
+		.install_type = "app",
+		.target_path = "/Applications/Firefox.app",
+		.bundle_id = "org.mozilla.firefox",
+		.upstream_version = "135.0.1",
+		.src_url = "https://example.org/firefox.dmg",
+		.src_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		.installed_at = 1700000100,
+	};
+
+	snprintf(user_root, sizeof(user_root), "%s/unreadable_user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/unreadable_global", tmp_root);
+	CHECK(setenv("RIME_USER_ROOT", user_root, 1) == 0);
+	CHECK(setenv("RIME_GLOBAL_ROOT", global_root, 1) == 0);
+	CHECK(rime_paths_init(&global_paths, RIME_SCOPE_GLOBAL) == 0);
+
+	CHECK(rime_db_open(&global_db, global_paths.db_path, false) == 0);
+	CHECK(rime_db_insert_app(global_db, &global_app, NULL, 0) == 0);
+	rime_db_close(global_db);
+	global_db = NULL;
+
+	/* Unreadable chmod 000 DB must fail closed for non-root callers */
+	if (geteuid() != 0) {
+		CHECK(chmod(global_paths.db_path, 0000) == 0);
+		chmod_applied = true;
+		CHECK(rime_db_open_opposite(&opp, RIME_SCOPE_USER) < 0);
+		CHECK(opp == NULL);
+		CHECK(rime_db_check_opposite_bundle_id(RIME_SCOPE_USER,
+						       "org.mozilla.firefox",
+						       &conflict, &found) < 0);
+		CHECK(!found);
+		CHECK(chmod(global_paths.db_path, 0644) == 0);
+		chmod_applied = false;
+	}
+
+	/* Corrupt non-SQLite DB file must fail closed even as root */
+	snprintf(corrupt_global, sizeof(corrupt_global),
+		 "%s/corrupt_global", tmp_root);
+	CHECK(setenv("RIME_GLOBAL_ROOT", corrupt_global, 1) == 0);
+	CHECK(rime_paths_init(&global_paths, RIME_SCOPE_GLOBAL) == 0);
+	CHECK(rime_fs_write_file_atomic(global_paths.db_path,
+					"not-a-sqlite-db", 15, 0644) == 0);
+	CHECK(rime_db_open_opposite(&opp, RIME_SCOPE_USER) < 0);
+	CHECK(opp == NULL);
+	CHECK(rime_db_check_opposite_bundle_id(RIME_SCOPE_USER,
+					       "org.mozilla.firefox",
+					       &conflict, &found) < 0);
+	CHECK(!found);
+
+	/* Directory at db_path must fail closed with -EISDIR */
+	snprintf(dir_global, sizeof(dir_global), "%s/dir_global", tmp_root);
+	CHECK(setenv("RIME_GLOBAL_ROOT", dir_global, 1) == 0);
+	CHECK(rime_paths_init(&global_paths, RIME_SCOPE_GLOBAL) == 0);
+	CHECK(rime_fs_mkdir_p(global_paths.db_path, 0755) == 0);
+	CHECK(rime_db_open_opposite(&opp, RIME_SCOPE_USER) == -EISDIR);
+	CHECK(opp == NULL);
+	CHECK(rime_db_check_opposite_bundle_id(RIME_SCOPE_USER,
+					       "org.mozilla.firefox",
+					       &conflict, &found) == -EISDIR);
+	CHECK(!found);
+out:
+	if (chmod_applied)
+		(void)chmod(global_paths.db_path, 0644);
+	(void)unsetenv("RIME_USER_ROOT");
+	(void)unsetenv("RIME_GLOBAL_ROOT");
+	rime_db_app_free(&conflict);
+	rime_db_close(opp);
+	rime_db_close(global_db);
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -358,7 +445,8 @@ int main(void)
 	if (test_schema_migration(tmp_root) < 0 ||
 	    test_transactions_and_rollback(tmp_root) < 0 ||
 	    test_packages_and_cascade(tmp_root) < 0 ||
-	    test_opposite_scope_and_apps(tmp_root) < 0) {
+	    test_opposite_scope_and_apps(tmp_root) < 0 ||
+	    test_opposite_scope_unreadable(tmp_root) < 0) {
 		ret = 1;
 	}
 

@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct rime_db {
@@ -97,8 +98,14 @@ static int map_sqlite_err(sqlite3 *conn, int rc)
 		else
 			ret = -EINVAL;
 		break;
+	case SQLITE_PERM:
+		ret = -EACCES;
+		break;
 	case SQLITE_CANTOPEN:
-		ret = -ENOENT;
+		if (ext == SQLITE_CANTOPEN_ISDIR)
+			ret = -EISDIR;
+		else
+			ret = -EIO;
 		break;
 	default:
 		ret = -EIO;
@@ -314,7 +321,21 @@ int rime_db_open(struct rime_db **out, const char *db_path, bool read_only)
 	*out = NULL;
 
 	if (read_only) {
-		if (access(db_path, F_OK) != 0) {
+		struct stat st;
+
+		if (lstat(db_path, &st) < 0) {
+			ret = -errno;
+			goto out;
+		}
+		if (stat(db_path, &st) < 0) {
+			ret = -errno;
+			goto out;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			ret = -EISDIR;
+			goto out;
+		}
+		if (access(db_path, R_OK) != 0) {
 			ret = -errno;
 			goto out;
 		}
@@ -345,7 +366,11 @@ int rime_db_open(struct rime_db **out, const char *db_path, bool read_only)
 	if (ret < 0)
 		goto out_close;
 
-	if (!read_only) {
+	if (read_only) {
+		ret = exec_sql_do(db, "SELECT 1 FROM sqlite_master LIMIT 1;");
+		if (ret < 0)
+			goto out_close;
+	} else {
 		ret = exec_sql_do(db, "PRAGMA journal_mode = WAL;");
 		if (ret < 0)
 			goto out_close;
@@ -370,6 +395,7 @@ int rime_db_open_opposite(struct rime_db **out, enum rime_scope active_scope)
 	int ret = 0;
 	struct rime_paths opp_paths;
 	enum rime_scope opp_scope;
+	struct stat st;
 
 	if (!out) {
 		ret = -EINVAL;
@@ -383,11 +409,17 @@ int rime_db_open_opposite(struct rime_db **out, enum rime_scope active_scope)
 	if (ret < 0)
 		goto out;
 
-	ret = rime_db_open(out, opp_paths.db_path, true);
-	if (ret == -ENOENT) {
-		*out = NULL;
-		ret = 0;
+	if (lstat(opp_paths.db_path, &st) < 0) {
+		if (errno == ENOENT) {
+			*out = NULL;
+			ret = 0;
+		} else {
+			ret = -errno;
+		}
+		goto out;
 	}
+
+	ret = rime_db_open(out, opp_paths.db_path, true);
 out:
 	return ret;
 }
