@@ -38,6 +38,9 @@ add_library(rime_core STATIC
 	src/macho/relocate.c
 	src/store/hash_input.c
 	src/store/store.c
+	src/cask/plist.c
+	src/cask/extract.c
+	src/cask/cask.c
 	src/cli/cli.c
 )
 target_include_directories(rime_core PUBLIC
@@ -93,3 +96,12 @@ target_compile_definitions(test_cli_build PRIVATE
 target_link_libraries(test_cli_build PRIVATE rime_core)
 add_test(NAME test_cli_build COMMAND test_cli_build)
 set_tests_properties(test_cli_build PROPERTIES TIMEOUT 30)
+
+add_executable(test_cask tests/test_cask.c)
+target_compile_options(test_cask PRIVATE -Wall -Wextra)
+target_compile_definitions(test_cask PRIVATE
+	RIME_BIN_PATH="$<TARGET_FILE:rime>"
+)
+target_link_libraries(test_cask PRIVATE rime_core)
+add_test(NAME test_cask COMMAND test_cask)
+set_tests_properties(test_cask PROPERTIES TIMEOUT 30)

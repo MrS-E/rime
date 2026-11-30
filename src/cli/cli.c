@@ -1,6 +1,8 @@
+#include "cask/cask.h"
 #include "cli/cli.h"
 #include "core/scope.h"
 #include "db/db.h"
+#include "recipe/recipe.h"
 #include "store/store.h"
 #include "yyjson/yyjson.h"
 
@@ -10,11 +12,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 struct cli_opts {
 	enum rime_scope scope;
 	bool json;
 	bool force;
+	bool zap;
+	bool no_quarantine;
 	bool help;
 	bool version;
 };
@@ -25,16 +30,19 @@ static void print_usage(FILE *out)
 		"Usage: rime <command> [options]\n"
 		"\n"
 		"Commands:\n"
-		"  install <recipe.toml> [--scope=user|global] [--force]\n"
-		"  remove <pkg> [--scope=user|global] [--force]\n"
+		"  install <recipe.toml> [--scope=user|global] [--force] [--no-quarantine]\n"
+		"  remove <pkg> [--scope=user|global] [--force] [--zap]\n"
 		"  list [--scope=user|global] [--json]\n"
 		"  info <pkg> [--scope=user|global] [--json]\n"
+		"  outdated [<recipe.toml>...] [--scope=user|global] [--json]\n"
 		"  gc [--scope=user|global] [--json]\n"
 		"  verify [--scope=user|global] [--json]\n"
 		"\n"
 		"Options:\n"
 		"  --scope=user|global   Target scope (default: user)\n"
-		"  --force               Force overwrite or removal\n"
+		"  --force               Force overwrite, cross-scope override, or removal\n"
+		"  --zap                 Remove cask data/preferences paths on remove\n"
+		"  --no-quarantine       Skip setting com.apple.quarantine on installed .app\n"
 		"  --json                Emit machine-readable JSON output\n"
 		"  -h, --help            Show this help message\n"
 		"  -V, --version         Show rime version\n");
@@ -73,6 +81,10 @@ static int parse_common_flags(int argc, char **argv, int start_idx,
 			opts->json = true;
 		} else if (strcmp(arg, "--force") == 0) {
 			opts->force = true;
+		} else if (strcmp(arg, "--zap") == 0) {
+			opts->zap = true;
+		} else if (strcmp(arg, "--no-quarantine") == 0) {
+			opts->no_quarantine = true;
 		} else if (strcmp(arg, "-h") == 0 ||
 			   strcmp(arg, "--help") == 0) {
 			opts->help = true;
@@ -115,6 +127,24 @@ static int parse_common_flags(int argc, char **argv, int start_idx,
 	if (out_pos_count)
 		*out_pos_count = n_pos;
 out:
+	return ret;
+}
+
+static int validate_cmd_flags(const struct cli_opts *opts,
+			      bool allow_zap, bool allow_no_quarantine,
+			      FILE *err)
+{
+	int ret = 0;
+
+	if (opts->zap && !allow_zap) {
+		fprintf(err, "rime: --zap is only supported with 'remove'\n");
+		ret = -EINVAL;
+	} else if (opts->no_quarantine && !allow_no_quarantine) {
+		fprintf(err,
+			"rime: --no-quarantine is only supported with 'install'\n");
+		ret = -EINVAL;
+	}
+
 	return ret;
 }
 
@@ -601,6 +631,8 @@ static int cmd_list(int argc, char **argv, FILE *out, FILE *err)
 	bool report_error = false;
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 0, &n_pos, err);
+	if (ret == 0)
+		ret = validate_cmd_flags(&opts, false, false, err);
 	if (ret < 0)
 		goto out;
 
@@ -703,6 +735,8 @@ static int cmd_info(int argc, char **argv, FILE *out, FILE *err)
 	size_t i;
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 1, &n_pos, err);
+	if (ret == 0)
+		ret = validate_cmd_flags(&opts, false, false, err);
 	if (ret < 0)
 		goto out;
 
@@ -861,9 +895,12 @@ static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 	const char *pos[1] = { NULL };
 	size_t n_pos = 0;
 	struct rime_paths paths;
+	struct rime_recipe rec;
 	char err_buf[512] = { 0 };
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 1, &n_pos, err);
+	if (ret == 0)
+		ret = validate_cmd_flags(&opts, false, true, err);
 	if (ret < 0)
 		goto out;
 
@@ -890,8 +927,33 @@ static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 		goto out;
 	}
 
-	ret = rime_store_install_recipe_file(&paths, pos[0], opts.force,
-					     err_buf, sizeof(err_buf));
+	rime_recipe_init(&rec, RIME_RECIPE_CLI);
+	ret = rime_recipe_load_file(pos[0], &rec, err_buf, sizeof(err_buf));
+	if (ret < 0) {
+		rime_recipe_free(&rec);
+		fprintf(err, "rime: install failed: %s\n",
+			err_buf[0] ? err_buf : strerror(-ret));
+		goto out;
+	}
+
+	if (rec.package.kind == RIME_RECIPE_CASK) {
+		rime_recipe_free(&rec);
+		ret = rime_cask_install_recipe_file(&paths, pos[0],
+						    opts.force,
+						    opts.no_quarantine,
+						    err_buf, sizeof(err_buf));
+	} else {
+		rime_recipe_free(&rec);
+		if (opts.no_quarantine) {
+			fprintf(err,
+				"rime: --no-quarantine is only valid for cask recipes\n");
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = rime_store_install_recipe_file(&paths, pos[0], opts.force,
+						     err_buf, sizeof(err_buf));
+	}
+
 	if (ret < 0) {
 		fprintf(err, "rime: install failed: %s\n",
 			err_buf[0] ? err_buf : strerror(-ret));
@@ -904,6 +966,36 @@ out:
 	return ret;
 }
 
+static int target_is_installed_cask(const struct rime_paths *paths,
+				    const char *target, bool *out_is_cask)
+{
+	int ret = 0;
+	struct rime_db *db = NULL;
+	struct rime_db_app app = { 0 };
+	bool found = false;
+	struct stat st;
+
+	*out_is_cask = false;
+	if (lstat(paths->db_path, &st) < 0) {
+		if (errno != ENOENT)
+			ret = -errno;
+		goto out;
+	}
+
+	ret = rime_db_open(&db, paths->db_path, false);
+	if (ret < 0)
+		goto out;
+
+	ret = rime_db_get_app(db, target, &app, &found);
+	if (ret == 0 && found)
+		*out_is_cask = true;
+
+	rime_db_app_free(&app);
+	rime_db_close(db);
+out:
+	return ret;
+}
+
 static int cmd_remove(int argc, char **argv, FILE *out, FILE *err)
 {
 	int ret = 0;
@@ -911,9 +1003,12 @@ static int cmd_remove(int argc, char **argv, FILE *out, FILE *err)
 	const char *pos[1] = { NULL };
 	size_t n_pos = 0;
 	struct rime_paths paths;
+	bool is_cask = false;
 	char err_buf[512] = { 0 };
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 1, &n_pos, err);
+	if (ret == 0)
+		ret = validate_cmd_flags(&opts, true, false, err);
 	if (ret < 0)
 		goto out;
 
@@ -940,8 +1035,26 @@ static int cmd_remove(int argc, char **argv, FILE *out, FILE *err)
 		goto out;
 	}
 
-	ret = rime_store_remove_pkg(&paths, pos[0], opts.force,
-				    err_buf, sizeof(err_buf));
+	ret = target_is_installed_cask(&paths, pos[0], &is_cask);
+	if (ret < 0) {
+		fprintf(err, "rime: remove failed: failed to open database '%s': %s\n",
+			paths.db_path, strerror(-ret));
+		goto out;
+	}
+
+	if (is_cask) {
+		ret = rime_cask_remove(&paths, pos[0], opts.force, opts.zap,
+				       err_buf, sizeof(err_buf));
+	} else if (opts.zap) {
+		fprintf(err,
+			"rime: remove failed: --zap is only supported for installed casks\n");
+		ret = -EINVAL;
+		goto out;
+	} else {
+		ret = rime_store_remove_pkg(&paths, pos[0], opts.force,
+					    err_buf, sizeof(err_buf));
+	}
+
 	if (ret < 0) {
 		fprintf(err, "rime: remove failed: %s\n",
 			err_buf[0] ? err_buf : strerror(-ret));
@@ -1018,6 +1131,8 @@ static int cmd_gc(int argc, char **argv, FILE *out, FILE *err)
 	size_t i;
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 0, &n_pos, err);
+	if (ret == 0)
+		ret = validate_cmd_flags(&opts, false, false, err);
 	if (ret < 0)
 		goto out;
 
@@ -1077,11 +1192,19 @@ static int cmd_verify(int argc, char **argv, FILE *out, FILE *err)
 	const char *pos[1] = { NULL };
 	size_t n_pos = 0;
 	struct rime_paths paths;
-	struct rime_verify_result res = { 0 };
-	char err_buf[512] = { 0 };
+	struct rime_verify_result store_res = { 0 };
+	struct rime_cask_verify_result cask_res = { 0 };
+	char store_err[512] = { 0 };
+	char cask_err[512] = { 0 };
+	char combined_err[512] = { 0 };
+	int sret;
+	int cret;
 	int vret;
+	size_t total_failures;
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 0, &n_pos, err);
+	if (ret == 0)
+		ret = validate_cmd_flags(&opts, false, false, err);
 	if (ret < 0)
 		goto out;
 
@@ -1102,7 +1225,17 @@ static int cmd_verify(int argc, char **argv, FILE *out, FILE *err)
 		goto out;
 	}
 
-	vret = rime_store_verify(&paths, &res, err_buf, sizeof(err_buf));
+	sret = rime_store_verify(&paths, &store_res,
+				 store_err, sizeof(store_err));
+	cret = rime_cask_verify(&paths, &cask_res, cask_err, sizeof(cask_err));
+	vret = (sret < 0) ? sret : cret;
+	total_failures = store_res.failures + cask_res.failures;
+
+	if (store_err[0])
+		snprintf(combined_err, sizeof(combined_err), "%s", store_err);
+	else if (cask_err[0])
+		snprintf(combined_err, sizeof(combined_err), "%s", cask_err);
+
 	if (opts.json) {
 		yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
 		yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
@@ -1116,12 +1249,18 @@ static int cmd_verify(int argc, char **argv, FILE *out, FILE *err)
 				rime_scope_name(opts.scope));
 			ok = ok && yyjson_mut_obj_add_uint(
 				doc, root, "packages_checked",
-				res.packages_checked);
+				store_res.packages_checked);
 			ok = ok && yyjson_mut_obj_add_uint(
-				doc, root, "failures", res.failures);
-			if (err_buf[0])
+				doc, root, "apps_checked",
+				cask_res.apps_checked);
+			ok = ok && yyjson_mut_obj_add_uint(
+				doc, root, "apps_drifted",
+				cask_res.apps_drifted);
+			ok = ok && yyjson_mut_obj_add_uint(
+				doc, root, "failures", total_failures);
+			if (combined_err[0])
 				ok = ok && yyjson_mut_obj_add_strcpy(
-					doc, root, "error", err_buf);
+					doc, root, "error", combined_err);
 		}
 		if (!ok) {
 			yyjson_mut_doc_free(doc);
@@ -1141,15 +1280,208 @@ static int cmd_verify(int argc, char **argv, FILE *out, FILE *err)
 		fprintf(out, "%s\n", json_str);
 		free(json_str);
 	} else if (vret == 0) {
-		fprintf(out, "Verified %zu package(s) in %s scope: OK\n",
-			res.packages_checked, rime_scope_name(opts.scope));
+		fprintf(out,
+			"Verified %zu package(s) and %zu cask(s) in %s scope: OK",
+			store_res.packages_checked, cask_res.apps_checked,
+			rime_scope_name(opts.scope));
+		if (cask_res.apps_drifted > 0)
+			fprintf(out, " (%zu drifted on disk)",
+				cask_res.apps_drifted);
+		fprintf(out, "\n");
 	}
 
 	if (vret < 0) {
 		fprintf(err, "rime: verify failed: %s\n",
-			err_buf[0] ? err_buf : strerror(-vret));
+			combined_err[0] ? combined_err : strerror(-vret));
 		ret = vret;
 	}
+out:
+	return ret;
+}
+
+static int build_outdated_json(enum rime_scope scope,
+			       const struct rime_outdated_entry *entries,
+			       size_t n_entries, char **out_json)
+{
+	int ret = 0;
+	yyjson_mut_doc *doc = NULL;
+	yyjson_mut_val *root;
+	yyjson_mut_val *arr;
+	char *str = NULL;
+	size_t i;
+	bool ok = true;
+
+	*out_json = NULL;
+	doc = yyjson_mut_doc_new(NULL);
+	if (!doc) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	root = yyjson_mut_obj(doc);
+	arr = yyjson_mut_arr(doc);
+	if (!root || !arr) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	yyjson_mut_doc_set_root(doc, root);
+
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, root, "scope",
+					     rime_scope_name(scope));
+	for (i = 0; i < n_entries && ok; i++) {
+		const struct rime_outdated_entry *e = &entries[i];
+		yyjson_mut_val *obj = yyjson_mut_obj(doc);
+
+		if (!obj) {
+			ok = false;
+			break;
+		}
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "token",
+						     e->token);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "install_type",
+						     e->install_type);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "target_path",
+						     e->target_path);
+		ok = ok && json_add_str_or_null(doc, obj, "bundle_id",
+						e->bundle_id);
+		ok = ok && yyjson_mut_obj_add_strcpy(
+			doc, obj, "installed_upstream_version",
+			e->installed_upstream_version);
+		ok = ok && json_add_str_or_null(
+			doc, obj, "recipe_upstream_version",
+			e->recipe_upstream_version);
+		ok = ok && json_add_str_or_null(
+			doc, obj, "recorded_bundle_short_version",
+			e->recorded_short_version);
+		ok = ok && json_add_str_or_null(
+			doc, obj, "recorded_bundle_version",
+			e->recorded_bundle_version);
+		ok = ok && json_add_str_or_null(
+			doc, obj, "live_bundle_short_version",
+			e->live_short_version);
+		ok = ok && json_add_str_or_null(
+			doc, obj, "live_bundle_version",
+			e->live_bundle_version);
+		ok = ok && yyjson_mut_obj_add_bool(doc, obj, "auto_updates",
+						   e->auto_updates);
+		ok = ok && yyjson_mut_obj_add_bool(doc, obj, "self_updated",
+						   e->self_updated);
+		ok = ok && yyjson_mut_obj_add_bool(doc, obj, "outdated",
+						   e->outdated);
+		ok = ok && yyjson_mut_obj_add_bool(
+			doc, obj, "downgrade_blocked", e->downgrade_blocked);
+		ok = ok && yyjson_mut_obj_add_bool(doc, obj, "missing",
+						   e->missing);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "status",
+						     e->status);
+		ok = ok && yyjson_mut_arr_add_val(arr, obj);
+	}
+	ok = ok && yyjson_mut_obj_add_val(doc, root, "apps", arr);
+	if (!ok) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+	if (!str) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	*out_json = str;
+out_free:
+	yyjson_mut_doc_free(doc);
+out:
+	return ret;
+}
+
+static int cmd_outdated(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts = { .scope = RIME_SCOPE_USER };
+	const char **pos = NULL;
+	size_t n_pos = 0;
+	struct rime_paths paths;
+	struct rime_outdated_entry *entries = NULL;
+	size_t n_entries = 0;
+	char err_buf[512] = { 0 };
+	size_t i;
+
+	if (argc > 2) {
+		pos = calloc((size_t)(argc - 2), sizeof(*pos));
+		if (!pos) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos,
+				 argc > 2 ? (size_t)(argc - 2) : 0,
+				 &n_pos, err);
+	if (ret == 0)
+		ret = validate_cmd_flags(&opts, false, false, err);
+	if (ret < 0)
+		goto out_free_pos;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out_free_pos;
+	}
+
+	if (opts.version) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+		goto out_free_pos;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime: failed to resolve %s scope paths\n",
+			rime_scope_name(opts.scope));
+		goto out_free_pos;
+	}
+
+	ret = rime_cask_outdated(&paths, pos, n_pos, &entries, &n_entries,
+				 err_buf, sizeof(err_buf));
+	if (ret < 0) {
+		fprintf(err, "rime: outdated failed: %s\n",
+			err_buf[0] ? err_buf : strerror(-ret));
+		goto out_free_pos;
+	}
+
+	if (opts.json) {
+		char *json_str = NULL;
+
+		ret = build_outdated_json(opts.scope, entries, n_entries,
+					  &json_str);
+		if (ret < 0) {
+			fprintf(err, "rime: outdated json failed: %s\n",
+				strerror(-ret));
+			goto out_free;
+		}
+		fprintf(out, "%s\n", json_str);
+		free(json_str);
+	} else {
+		fprintf(out, "Outdated check (%s, %zu cask(s)):\n",
+			rime_scope_name(opts.scope), n_entries);
+		for (i = 0; i < n_entries; i++) {
+			const struct rime_outdated_entry *e = &entries[i];
+
+			fprintf(out,
+				"  %-18s installed=%s recipe=%s live=%s (%s) [%s]\n",
+				e->token,
+				e->installed_upstream_version,
+				e->recipe_upstream_version ?
+				e->recipe_upstream_version : "-",
+				e->live_short_version ?
+				e->live_short_version : "-",
+				e->live_bundle_version ?
+				e->live_bundle_version : "-",
+				e->status);
+		}
+	}
+
+out_free:
+	rime_outdated_entry_list_free(entries, n_entries);
+out_free_pos:
+	free(pos);
 out:
 	return ret;
 }
@@ -1188,7 +1520,9 @@ int rime_cli_run(int argc, char **argv, FILE *out, FILE *err)
 		ret = cmd_gc(argc, argv, out, err);
 	} else if (strcmp(cmd, "verify") == 0) {
 		ret = cmd_verify(argc, argv, out, err);
-	} else if (strcmp(cmd, "outdated") == 0 || strcmp(cmd, "import") == 0) {
+	} else if (strcmp(cmd, "outdated") == 0) {
+		ret = cmd_outdated(argc, argv, out, err);
+	} else if (strcmp(cmd, "import") == 0) {
 		fprintf(err, "rime: subcommand '%s' is not implemented yet\n",
 			cmd);
 		ret = -ENOSYS;
