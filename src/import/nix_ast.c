@@ -327,6 +327,19 @@ static bool node_is_attrset(TSNode node)
 	       node_is(node, "rec_attrset_expression");
 }
 
+static bool contains_node_type(TSNode node, const char *type)
+{
+	uint32_t i;
+
+	if (node_is(node, type))
+		return true;
+	for (i = 0; i < ts_node_named_child_count(node); i++) {
+		if (contains_node_type(ts_node_named_child(node, i), type))
+			return true;
+	}
+	return false;
+}
+
 static TSNode field(TSNode node, const char *name)
 {
 	return ts_node_child_by_field_name(node, name, (uint32_t)strlen(name));
@@ -396,7 +409,7 @@ static const struct nix_binding *scope_find(const struct nix_scope *sc,
 	const struct nix_binding *hit = NULL;
 	size_t i;
 
-	for (i = 0; i < sc->count; i++) {
+	for (i = sc->count; i-- > 0; ) {
 		if (node_text_eq(sc->items[i].name, src, name, name_len)) {
 			hit = &sc->items[i];
 			break;
@@ -988,6 +1001,13 @@ static int parse_src(struct nix_extract_ctx *ctx,
 		ctx->src_blocked = true;
 		ret = todo_add(&ctx->src_todos,
 			       "Nix src is inherited and cannot be resolved statically; set [source] manually");
+		goto out;
+	}
+
+	if (contains_node_type(b->expr, "let_expression")) {
+		ctx->src_blocked = true;
+		ret = todo_add(&ctx->src_todos,
+			       "Nix src expression contains 'let'; lexical scoping of let bindings in src is not supported; set [source] manually");
 		goto out;
 	}
 

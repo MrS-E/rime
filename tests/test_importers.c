@@ -651,6 +651,20 @@ static void test_nix_builder_shapes(const char *tmp_dir)
 	CHECK(!list_has(&recipe.u.cli.deps.dynamic, "lib"));
 	rime_recipe_free(&recipe);
 	free(toml);
+
+	/* let shadowing in source - should be blocked */
+	toml = import_nix_text(tmp_dir, "let-shadow.nix",
+		"{ stdenv, fetchurl }:\n"
+		"let version = \"1\"; in\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"shadow\";\n"
+		"  version = \"2\";\n"
+		"  src = let version = \"3\"; in fetchurl { url = \"https://example.org/shadow-${version}.tar.gz\"; sha256 = \"" PLACEHOLDER_SHA "\"; };\n"
+		"}\n", &recipe);
+	CHECK(strstr(toml, "Nix src expression contains 'let'") != NULL);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	rime_recipe_free(&recipe);
+	free(toml);
 }
 
 static void test_nix_flake_shapes(const char *tmp_dir)
