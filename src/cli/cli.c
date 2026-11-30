@@ -1,0 +1,845 @@
+#include "cli/cli.h"
+#include "core/scope.h"
+#include "db/db.h"
+#include "yyjson/yyjson.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct cli_opts {
+	enum rime_scope scope;
+	bool json;
+	bool help;
+	bool version;
+};
+
+static void print_usage(FILE *out)
+{
+	fprintf(out,
+		"Usage: rime <command> [options]\n"
+		"\n"
+		"Commands:\n"
+		"  list [--scope=user|global] [--json]\n"
+		"  info <pkg> [--scope=user|global] [--json]\n"
+		"\n"
+		"Options:\n"
+		"  --scope=user|global   Target scope (default: user)\n"
+		"  --json                Emit machine-readable JSON output\n"
+		"  -h, --help            Show this help message\n"
+		"  -V, --version         Show rime version\n");
+}
+
+static int parse_scope_value(const char *val, enum rime_scope *out_scope)
+{
+	int ret = 0;
+
+	if (!val) {
+		ret = -EINVAL;
+	} else if (strcmp(val, "user") == 0) {
+		*out_scope = RIME_SCOPE_USER;
+	} else if (strcmp(val, "global") == 0) {
+		*out_scope = RIME_SCOPE_GLOBAL;
+	} else {
+		ret = -EINVAL;
+	}
+
+	return ret;
+}
+
+static int parse_common_flags(int argc, char **argv, int start_idx,
+			      struct cli_opts *opts,
+			      const char **pos_args, size_t max_pos,
+			      size_t *out_pos_count, FILE *err)
+{
+	int ret = 0;
+	int i;
+	size_t n_pos = 0;
+
+	for (i = start_idx; i < argc; i++) {
+		const char *arg = argv[i];
+
+		if (strcmp(arg, "--json") == 0) {
+			opts->json = true;
+		} else if (strcmp(arg, "-h") == 0 ||
+			   strcmp(arg, "--help") == 0) {
+			opts->help = true;
+		} else if (strcmp(arg, "-V") == 0 ||
+			   strcmp(arg, "--version") == 0) {
+			opts->version = true;
+		} else if (strncmp(arg, "--scope=", 8) == 0) {
+			if (parse_scope_value(arg + 8, &opts->scope) < 0) {
+				fprintf(err,
+					"rime: invalid scope '%s' (expected user or global)\n",
+					arg + 8);
+				ret = -EINVAL;
+				goto out;
+			}
+		} else if (strcmp(arg, "--scope") == 0) {
+			if (i + 1 >= argc ||
+			    parse_scope_value(argv[i + 1], &opts->scope) < 0) {
+				fprintf(err,
+					"rime: --scope requires 'user' or 'global'\n");
+				ret = -EINVAL;
+				goto out;
+			}
+			i++;
+		} else if (arg[0] == '-') {
+			fprintf(err, "rime: unknown option '%s'\n", arg);
+			ret = -EINVAL;
+			goto out;
+		} else {
+			if (n_pos >= max_pos) {
+				fprintf(err,
+					"rime: unexpected argument '%s'\n",
+					arg);
+				ret = -EINVAL;
+				goto out;
+			}
+			pos_args[n_pos++] = arg;
+		}
+	}
+
+	if (out_pos_count)
+		*out_pos_count = n_pos;
+out:
+	return ret;
+}
+
+static yyjson_mut_val *json_add_parsed_bins(yyjson_mut_doc *doc,
+					    const char *bins_json)
+{
+	yyjson_mut_val *arr = NULL;
+	yyjson_doc *parsed = NULL;
+
+	if (bins_json && bins_json[0] != '\0') {
+		parsed = yyjson_read(bins_json, strlen(bins_json), 0);
+		if (parsed) {
+			yyjson_val *root = yyjson_doc_get_root(parsed);
+
+			if (yyjson_is_arr(root))
+				arr = yyjson_val_mut_copy(doc, root);
+			yyjson_doc_free(parsed);
+		}
+	}
+
+	if (!arr)
+		arr = yyjson_mut_arr(doc);
+
+	return arr;
+}
+
+static bool json_add_str_or_null(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+				 const char *key, const char *val)
+{
+	bool ok;
+
+	if (val)
+		ok = yyjson_mut_obj_add_strcpy(doc, obj, key, val);
+	else
+		ok = yyjson_mut_obj_add_null(doc, obj, key);
+
+	return ok;
+}
+
+static int build_pkg_json_obj(yyjson_mut_doc *doc, struct rime_db *db,
+			      enum rime_scope scope,
+			      const struct rime_db_package *pkg,
+			      yyjson_mut_val **out_obj)
+{
+	int ret = 0;
+	struct rime_db_dep *deps = NULL;
+	size_t n_deps = 0;
+	char **sys_deps = NULL;
+	size_t n_sys = 0;
+	yyjson_mut_val *obj;
+	yyjson_mut_val *origin;
+	yyjson_mut_val *dyn_arr;
+	yyjson_mut_val *stat_arr;
+	yyjson_mut_val *bld_arr;
+	yyjson_mut_val *sys_arr;
+	yyjson_mut_val *bins_arr;
+	bool ok = true;
+	size_t i;
+
+	*out_obj = NULL;
+
+	ret = rime_db_get_package_deps(db, pkg->store_id, &deps, &n_deps);
+	if (ret < 0)
+		goto out;
+
+	ret = rime_db_get_package_system_deps(db, pkg->store_id,
+					      &sys_deps, &n_sys);
+	if (ret < 0)
+		goto out_free;
+
+	obj = yyjson_mut_obj(doc);
+	origin = yyjson_mut_obj(doc);
+	dyn_arr = yyjson_mut_arr(doc);
+	stat_arr = yyjson_mut_arr(doc);
+	bld_arr = yyjson_mut_arr(doc);
+	sys_arr = yyjson_mut_arr(doc);
+	bins_arr = json_add_parsed_bins(doc, pkg->exposed_bins_json);
+
+	if (!obj || !origin || !dyn_arr || !stat_arr ||
+	    !bld_arr || !sys_arr || !bins_arr) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	ok = ok && yyjson_mut_obj_add_str(doc, obj, "kind", "cli");
+	ok = ok && yyjson_mut_obj_add_str(doc, obj, "scope",
+					  rime_scope_name(scope));
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "store_id",
+					     pkg->store_id);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "name", pkg->name);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "upstream_version",
+					     pkg->upstream_version);
+	ok = ok && yyjson_mut_obj_add_sint(doc, obj, "revision", pkg->revision);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "arch", pkg->arch);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "macos_sdk",
+					     pkg->macos_sdk);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "input_hash",
+					     pkg->input_hash);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "store_path",
+					     pkg->store_path);
+	ok = ok && yyjson_mut_obj_add_bool(doc, obj, "installed_on_request",
+					   pkg->installed_on_request);
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "exposed_bins", bins_arr);
+	ok = ok && yyjson_mut_obj_add_sint(doc, obj, "installed_at",
+					   pkg->installed_at);
+
+	ok = ok && json_add_str_or_null(doc, origin, "importer", pkg->importer);
+	ok = ok && json_add_str_or_null(doc, origin, "origin_ref",
+					pkg->origin_ref);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, origin, "src_url",
+					     pkg->src_url);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, origin, "src_sha256",
+					     pkg->src_sha256);
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "origin", origin);
+
+	for (i = 0; i < n_deps && ok; i++) {
+		yyjson_mut_val *dobj = yyjson_mut_obj(doc);
+
+		if (!dobj) {
+			ok = false;
+			break;
+		}
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, dobj, "store_id",
+						     deps[i].dep_store_id);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, dobj, "name",
+						     deps[i].dep_name);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, dobj, "hash",
+						     deps[i].dep_hash);
+
+		if (strcmp(deps[i].dep_kind, "dynamic") == 0)
+			ok = ok && yyjson_mut_arr_add_val(dyn_arr, dobj);
+		else if (strcmp(deps[i].dep_kind, "static") == 0)
+			ok = ok && yyjson_mut_arr_add_val(stat_arr, dobj);
+		else
+			ok = ok && yyjson_mut_arr_add_val(bld_arr, dobj);
+	}
+
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "dynamic_store_deps",
+					  dyn_arr);
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "static_deps", stat_arr);
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "build_deps", bld_arr);
+
+	for (i = 0; i < n_sys && ok; i++)
+		ok = ok && yyjson_mut_arr_add_strcpy(doc, sys_arr, sys_deps[i]);
+
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "system_deps", sys_arr);
+	if (!ok) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	*out_obj = obj;
+
+out_free:
+	rime_db_string_list_free(sys_deps, n_sys);
+	rime_db_dep_list_free(deps, n_deps);
+out:
+	return ret;
+}
+
+static int build_app_json_obj(yyjson_mut_doc *doc, struct rime_db *db,
+			      enum rime_scope scope,
+			      const struct rime_db_app *app,
+			      yyjson_mut_val **out_obj)
+{
+	int ret = 0;
+	struct rime_db_uninstall_rule *rules = NULL;
+	size_t n_rules = 0;
+	yyjson_mut_val *obj;
+	yyjson_mut_val *origin;
+	yyjson_mut_val *rules_arr;
+	bool ok = true;
+	size_t i;
+
+	*out_obj = NULL;
+
+	ret = rime_db_get_app_uninstall_rules(db, app->token, &rules, &n_rules);
+	if (ret < 0)
+		goto out;
+
+	obj = yyjson_mut_obj(doc);
+	origin = yyjson_mut_obj(doc);
+	rules_arr = yyjson_mut_arr(doc);
+	if (!obj || !origin || !rules_arr) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	ok = ok && yyjson_mut_obj_add_str(doc, obj, "kind", "cask");
+	ok = ok && yyjson_mut_obj_add_str(doc, obj, "scope",
+					  rime_scope_name(scope));
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "token", app->token);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "install_type",
+					     app->install_type);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "target_path",
+					     app->target_path);
+	ok = ok && json_add_str_or_null(doc, obj, "bundle_id", app->bundle_id);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, obj, "upstream_version",
+					     app->upstream_version);
+	ok = ok && json_add_str_or_null(doc, obj,
+					"recorded_bundle_short_version",
+					app->recorded_bundle_short_version);
+	ok = ok && json_add_str_or_null(doc, obj, "recorded_bundle_version",
+					app->recorded_bundle_version);
+	ok = ok && yyjson_mut_obj_add_bool(doc, obj, "auto_updates",
+					   app->auto_updates);
+	ok = ok && yyjson_mut_obj_add_sint(doc, obj, "installed_at",
+					   app->installed_at);
+
+	ok = ok && json_add_str_or_null(doc, origin, "importer", app->importer);
+	ok = ok && json_add_str_or_null(doc, origin, "origin_ref",
+					app->origin_ref);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, origin, "src_url",
+					     app->src_url);
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, origin, "src_sha256",
+					     app->src_sha256);
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "origin", origin);
+
+	for (i = 0; i < n_rules && ok; i++) {
+		yyjson_mut_val *robj = yyjson_mut_obj(doc);
+
+		if (!robj) {
+			ok = false;
+			break;
+		}
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, robj, "kind",
+						     rules[i].rule_kind);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, robj, "value",
+						     rules[i].value);
+		ok = ok && yyjson_mut_arr_add_val(rules_arr, robj);
+	}
+
+	ok = ok && yyjson_mut_obj_add_val(doc, obj, "uninstall_rules",
+					  rules_arr);
+	if (!ok) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	*out_obj = obj;
+
+out_free:
+	rime_db_uninstall_rule_list_free(rules, n_rules);
+out:
+	return ret;
+}
+
+static int print_pkg_human(FILE *out, struct rime_db *db, enum rime_scope scope,
+			   const struct rime_db_package *pkg)
+{
+	int ret = 0;
+	struct rime_db_dep *deps = NULL;
+	size_t n_deps = 0;
+	char **sys_deps = NULL;
+	size_t n_sys = 0;
+	size_t i;
+
+	ret = rime_db_get_package_deps(db, pkg->store_id, &deps, &n_deps);
+	if (ret < 0)
+		goto out;
+
+	ret = rime_db_get_package_system_deps(db, pkg->store_id,
+					      &sys_deps, &n_sys);
+	if (ret < 0)
+		goto out_free;
+
+	fprintf(out, "name: %s\n", pkg->name);
+	fprintf(out, "kind: cli (%s)\n", rime_scope_name(scope));
+	fprintf(out, "store_id: %s\n", pkg->store_id);
+	fprintf(out, "upstream_version: %s (revision %d)\n",
+		pkg->upstream_version, pkg->revision);
+	fprintf(out, "arch: %s\n", pkg->arch);
+	fprintf(out, "macos_sdk: %s\n", pkg->macos_sdk);
+	fprintf(out, "input_hash: %s\n", pkg->input_hash);
+	fprintf(out, "store_path: %s\n", pkg->store_path);
+	fprintf(out, "installed_on_request: %s\n",
+		pkg->installed_on_request ? "true" : "false");
+	fprintf(out, "exposed_bins: %s\n", pkg->exposed_bins_json);
+	fprintf(out, "origin: importer=%s ref=%s\n",
+		pkg->importer ? pkg->importer : "-",
+		pkg->origin_ref ? pkg->origin_ref : "-");
+	fprintf(out, "source: %s (sha256 %s)\n", pkg->src_url, pkg->src_sha256);
+
+	fprintf(out, "dynamic_store_deps:\n");
+	for (i = 0; i < n_deps; i++) {
+		if (strcmp(deps[i].dep_kind, "dynamic") == 0)
+			fprintf(out, "  - %s (%s)\n",
+				deps[i].dep_store_id, deps[i].dep_hash);
+	}
+
+	fprintf(out, "static_deps:\n");
+	for (i = 0; i < n_deps; i++) {
+		if (strcmp(deps[i].dep_kind, "static") == 0)
+			fprintf(out, "  - %s (%s)\n",
+				deps[i].dep_store_id, deps[i].dep_hash);
+	}
+
+	fprintf(out, "build_deps:\n");
+	for (i = 0; i < n_deps; i++) {
+		if (strcmp(deps[i].dep_kind, "build") == 0)
+			fprintf(out, "  - %s (%s)\n",
+				deps[i].dep_store_id, deps[i].dep_hash);
+	}
+
+	fprintf(out, "system_deps:\n");
+	for (i = 0; i < n_sys; i++)
+		fprintf(out, "  - %s\n", sys_deps[i]);
+
+out_free:
+	rime_db_string_list_free(sys_deps, n_sys);
+	rime_db_dep_list_free(deps, n_deps);
+out:
+	return ret;
+}
+
+static int print_app_human(FILE *out, struct rime_db *db, enum rime_scope scope,
+			   const struct rime_db_app *app)
+{
+	int ret = 0;
+	struct rime_db_uninstall_rule *rules = NULL;
+	size_t n_rules = 0;
+	size_t i;
+
+	ret = rime_db_get_app_uninstall_rules(db, app->token, &rules, &n_rules);
+	if (ret < 0)
+		goto out;
+
+	fprintf(out, "token: %s\n", app->token);
+	fprintf(out, "kind: cask/%s (%s)\n",
+		app->install_type, rime_scope_name(scope));
+	fprintf(out, "target_path: %s\n", app->target_path);
+	fprintf(out, "bundle_id: %s\n", app->bundle_id ? app->bundle_id : "-");
+	fprintf(out, "upstream_version: %s\n", app->upstream_version);
+	fprintf(out, "recorded_bundle_short_version: %s\n",
+		app->recorded_bundle_short_version ?
+		app->recorded_bundle_short_version : "-");
+	fprintf(out, "recorded_bundle_version: %s\n",
+		app->recorded_bundle_version ?
+		app->recorded_bundle_version : "-");
+	fprintf(out, "auto_updates: %s\n", app->auto_updates ? "true" : "false");
+	fprintf(out, "origin: importer=%s ref=%s\n",
+		app->importer ? app->importer : "-",
+		app->origin_ref ? app->origin_ref : "-");
+	fprintf(out, "source: %s (sha256 %s)\n", app->src_url, app->src_sha256);
+
+	if (n_rules > 0) {
+		fprintf(out, "uninstall_rules:\n");
+		for (i = 0; i < n_rules; i++)
+			fprintf(out, "  - [%s] %s\n",
+				rules[i].rule_kind, rules[i].value);
+	}
+
+	rime_db_uninstall_rule_list_free(rules, n_rules);
+out:
+	return ret;
+}
+
+static int cmd_list(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts = { .scope = RIME_SCOPE_USER };
+	const char *pos[1] = { NULL };
+	size_t n_pos = 0;
+	struct rime_paths paths;
+	struct rime_db *db = NULL;
+	struct rime_db_package *pkgs = NULL;
+	size_t n_pkgs = 0;
+	struct rime_db_app *apps = NULL;
+	size_t n_apps = 0;
+	size_t i;
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos, 0, &n_pos, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out;
+	}
+
+	if (opts.version) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+		goto out;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime: failed to resolve %s scope paths\n",
+			rime_scope_name(opts.scope));
+		goto out;
+	}
+
+	ret = rime_db_open(&db, paths.db_path, true);
+	if (ret == -ENOENT) {
+		ret = 0;
+	} else if (ret < 0) {
+		fprintf(err, "rime: failed to open database '%s': %s\n",
+			paths.db_path, strerror(-ret));
+		goto out;
+	} else {
+		ret = rime_db_list_packages(db, &pkgs, &n_pkgs);
+		if (ret < 0)
+			goto out_log;
+		ret = rime_db_list_apps(db, &apps, &n_apps);
+		if (ret < 0)
+			goto out_log;
+	}
+
+	if (opts.json) {
+		yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+		yyjson_mut_val *root;
+		yyjson_mut_val *pkg_arr;
+		yyjson_mut_val *app_arr;
+		char *json_str = NULL;
+
+		if (!doc) {
+			ret = -ENOMEM;
+			goto out_log;
+		}
+		root = yyjson_mut_obj(doc);
+		pkg_arr = yyjson_mut_arr(doc);
+		app_arr = yyjson_mut_arr(doc);
+		if (!root || !pkg_arr || !app_arr) {
+			yyjson_mut_doc_free(doc);
+			ret = -ENOMEM;
+			goto out_log;
+		}
+
+		yyjson_mut_doc_set_root(doc, root);
+		yyjson_mut_obj_add_str(doc, root, "scope",
+				       rime_scope_name(opts.scope));
+
+		for (i = 0; i < n_pkgs; i++) {
+			yyjson_mut_val *pobj = yyjson_mut_obj(doc);
+
+			if (!pobj) {
+				yyjson_mut_doc_free(doc);
+				ret = -ENOMEM;
+				goto out_log;
+			}
+			yyjson_mut_obj_add_str(doc, pobj, "store_id",
+					       pkgs[i].store_id);
+			yyjson_mut_obj_add_str(doc, pobj, "name", pkgs[i].name);
+			yyjson_mut_obj_add_str(doc, pobj, "upstream_version",
+					       pkgs[i].upstream_version);
+			yyjson_mut_obj_add_sint(doc, pobj, "revision",
+						pkgs[i].revision);
+			yyjson_mut_obj_add_bool(doc, pobj,
+						"installed_on_request",
+						pkgs[i].installed_on_request);
+			yyjson_mut_arr_add_val(pkg_arr, pobj);
+		}
+
+		for (i = 0; i < n_apps; i++) {
+			yyjson_mut_val *aobj = yyjson_mut_obj(doc);
+
+			if (!aobj) {
+				yyjson_mut_doc_free(doc);
+				ret = -ENOMEM;
+				goto out_log;
+			}
+			yyjson_mut_obj_add_str(doc, aobj, "token",
+					       apps[i].token);
+			yyjson_mut_obj_add_str(doc, aobj, "install_type",
+					       apps[i].install_type);
+			yyjson_mut_obj_add_str(doc, aobj, "upstream_version",
+					       apps[i].upstream_version);
+			yyjson_mut_obj_add_str(doc, aobj, "target_path",
+					       apps[i].target_path);
+			json_add_str_or_null(doc, aobj, "bundle_id",
+					     apps[i].bundle_id);
+			yyjson_mut_arr_add_val(app_arr, aobj);
+		}
+
+		yyjson_mut_obj_add_val(doc, root, "packages", pkg_arr);
+		yyjson_mut_obj_add_val(doc, root, "apps", app_arr);
+
+		json_str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+		yyjson_mut_doc_free(doc);
+		if (!json_str) {
+			ret = -ENOMEM;
+			goto out_log;
+		}
+		fprintf(out, "%s\n", json_str);
+		free(json_str);
+	} else {
+		fprintf(out, "Scope: %s\n", rime_scope_name(opts.scope));
+		fprintf(out, "Packages (%zu):\n", n_pkgs);
+		for (i = 0; i < n_pkgs; i++) {
+			fprintf(out, "  %-18s %-12s %s [%s]\n",
+				pkgs[i].name,
+				pkgs[i].upstream_version,
+				pkgs[i].store_id,
+				pkgs[i].installed_on_request ? "requested" : "dep");
+		}
+		fprintf(out, "Casks (%zu):\n", n_apps);
+		for (i = 0; i < n_apps; i++) {
+			fprintf(out, "  %-18s %-12s (%s) %s\n",
+				apps[i].token,
+				apps[i].upstream_version,
+				apps[i].install_type,
+				apps[i].target_path);
+		}
+	}
+
+	if (ret < 0)
+		goto out_log;
+
+out_free:
+	rime_db_app_list_free(apps, n_apps);
+	rime_db_package_list_free(pkgs, n_pkgs);
+	rime_db_close(db);
+out:
+	return ret;
+
+out_log:
+	fprintf(err, "rime: list failed: %s\n", strerror(-ret));
+	goto out_free;
+}
+
+static int cmd_info(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts = { .scope = RIME_SCOPE_USER };
+	const char *pos[1] = { NULL };
+	size_t n_pos = 0;
+	const char *target;
+	struct rime_paths paths;
+	struct rime_db *db = NULL;
+	struct rime_db_package exact_pkg = { 0 };
+	bool exact_found = false;
+	struct rime_db_package *all_pkgs = NULL;
+	size_t n_all_pkgs = 0;
+	size_t *match_idxs = NULL;
+	size_t n_matches = 0;
+	struct rime_db_app app = { 0 };
+	bool app_found = false;
+	bool err_logged = false;
+	size_t i;
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos, 1, &n_pos, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out;
+	}
+
+	if (opts.version) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+		goto out;
+	}
+
+	if (n_pos != 1) {
+		fprintf(err, "rime: info requires <pkg>\n");
+		ret = -EINVAL;
+		goto out;
+	}
+	target = pos[0];
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime: failed to resolve %s scope paths\n",
+			rime_scope_name(opts.scope));
+		goto out;
+	}
+
+	ret = rime_db_open(&db, paths.db_path, true);
+	if (ret < 0) {
+		if (ret == -ENOENT) {
+			fprintf(err, "rime: '%s' is not installed in %s scope\n",
+				target, rime_scope_name(opts.scope));
+		} else {
+			fprintf(err, "rime: failed to open database '%s': %s\n",
+				paths.db_path, strerror(-ret));
+		}
+		goto out;
+	}
+
+	ret = rime_db_get_package(db, target, &exact_pkg, &exact_found);
+	if (ret < 0)
+		goto out_free;
+
+	if (!exact_found) {
+		ret = rime_db_list_packages(db, &all_pkgs, &n_all_pkgs);
+		if (ret < 0)
+			goto out_free;
+
+		if (n_all_pkgs > 0) {
+			match_idxs = calloc(n_all_pkgs, sizeof(*match_idxs));
+			if (!match_idxs) {
+				ret = -ENOMEM;
+				goto out_free;
+			}
+			for (i = 0; i < n_all_pkgs; i++) {
+				if (strcmp(all_pkgs[i].name, target) == 0)
+					match_idxs[n_matches++] = i;
+			}
+		}
+
+		if (n_matches == 0) {
+			ret = rime_db_get_app(db, target, &app, &app_found);
+			if (ret < 0)
+				goto out_free;
+		}
+	}
+
+	if (!exact_found && n_matches == 0 && !app_found) {
+		fprintf(err, "rime: '%s' is not installed in %s scope\n",
+			target, rime_scope_name(opts.scope));
+		err_logged = true;
+		ret = -ENOENT;
+		goto out_free;
+	}
+
+	if (opts.json) {
+		yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+		yyjson_mut_val *root = NULL;
+		char *json_str = NULL;
+
+		if (!doc) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+
+		if (exact_found) {
+			ret = build_pkg_json_obj(doc, db, opts.scope,
+						 &exact_pkg, &root);
+		} else if (n_matches == 1) {
+			ret = build_pkg_json_obj(doc, db, opts.scope,
+						 &all_pkgs[match_idxs[0]],
+						 &root);
+		} else if (n_matches > 1) {
+			root = yyjson_mut_arr(doc);
+			if (!root)
+				ret = -ENOMEM;
+			for (i = 0; i < n_matches && ret == 0; i++) {
+				yyjson_mut_val *item = NULL;
+
+				ret = build_pkg_json_obj(
+					doc, db, opts.scope,
+					&all_pkgs[match_idxs[i]], &item);
+				if (ret == 0)
+					yyjson_mut_arr_add_val(root, item);
+			}
+		} else {
+			ret = build_app_json_obj(doc, db, opts.scope,
+						 &app, &root);
+		}
+
+		if (ret < 0) {
+			yyjson_mut_doc_free(doc);
+			goto out_free;
+		}
+
+		yyjson_mut_doc_set_root(doc, root);
+		json_str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+		yyjson_mut_doc_free(doc);
+		if (!json_str) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		fprintf(out, "%s\n", json_str);
+		free(json_str);
+	} else {
+		if (exact_found) {
+			ret = print_pkg_human(out, db, opts.scope, &exact_pkg);
+		} else if (n_matches > 0) {
+			for (i = 0; i < n_matches && ret == 0; i++) {
+				if (i > 0)
+					fprintf(out, "\n");
+				ret = print_pkg_human(out, db, opts.scope,
+						      &all_pkgs[match_idxs[i]]);
+			}
+		} else {
+			ret = print_app_human(out, db, opts.scope, &app);
+		}
+	}
+
+out_free:
+	if (ret < 0 && !err_logged)
+		fprintf(err, "rime: info failed: %s\n", strerror(-ret));
+	free(match_idxs);
+	rime_db_app_free(&app);
+	rime_db_package_list_free(all_pkgs, n_all_pkgs);
+	rime_db_package_free(&exact_pkg);
+	rime_db_close(db);
+out:
+	return ret;
+}
+
+int rime_cli_run(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	const char *cmd;
+
+	if (!out)
+		out = stdout;
+	if (!err)
+		err = stderr;
+
+	if (argc < 2) {
+		print_usage(out);
+		goto out;
+	}
+
+	cmd = argv[1];
+	if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0 ||
+	    strcmp(cmd, "help") == 0) {
+		print_usage(out);
+	} else if (strcmp(cmd, "-V") == 0 || strcmp(cmd, "--version") == 0 ||
+		   strcmp(cmd, "version") == 0) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+	} else if (strcmp(cmd, "list") == 0) {
+		ret = cmd_list(argc, argv, out, err);
+	} else if (strcmp(cmd, "info") == 0) {
+		ret = cmd_info(argc, argv, out, err);
+	} else if (strcmp(cmd, "install") == 0 || strcmp(cmd, "remove") == 0 ||
+		   strcmp(cmd, "outdated") == 0 || strcmp(cmd, "gc") == 0 ||
+		   strcmp(cmd, "verify") == 0 || strcmp(cmd, "import") == 0) {
+		fprintf(err, "rime: subcommand '%s' is not implemented yet\n",
+			cmd);
+		ret = -ENOSYS;
+	} else {
+		fprintf(err, "rime: unknown command '%s'\n", cmd);
+		print_usage(err);
+		ret = -EINVAL;
+	}
+out:
+	return ret < 0 ? 1 : 0;
+}
+
+int rime_cli_main(int argc, char **argv)
+{
+	return rime_cli_run(argc, argv, stdout, stderr);
+}

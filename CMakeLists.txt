@@ -28,7 +28,12 @@ add_library(rime_core STATIC
 	src/core/hash.c
 	src/core/fs.c
 	src/core/proc.c
+	src/core/dag.c
 	src/db/db.c
+	src/recipe/recipe.c
+	src/recipe/recipe_serialize.c
+	src/store/hash_input.c
+	src/cli/cli.c
 )
 target_include_directories(rime_core PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -56,3 +61,21 @@ add_executable(test_db tests/test_db.c)
 target_compile_options(test_db PRIVATE -Wall -Wextra)
 target_link_libraries(test_db PRIVATE rime_core)
 add_test(NAME test_db COMMAND test_db)
+
+add_executable(test_recipe tests/test_recipe.c)
+target_compile_options(test_recipe PRIVATE -Wall -Wextra)
+target_link_libraries(test_recipe PRIVATE rime_core)
+add_test(NAME test_recipe COMMAND test_recipe)
+
+add_executable(test_dag tests/test_dag.c)
+target_compile_options(test_dag PRIVATE -Wall -Wextra)
+target_link_libraries(test_dag PRIVATE rime_core)
+add_test(NAME test_dag COMMAND test_dag)
+
+add_executable(test_cli tests/test_cli.c)
+target_compile_options(test_cli PRIVATE -Wall -Wextra)
+target_compile_definitions(test_cli PRIVATE
+	RIME_BIN_PATH="$<TARGET_FILE:rime>"
+)
+target_link_libraries(test_cli PRIVATE rime_core)
+add_test(NAME test_cli COMMAND test_cli)
