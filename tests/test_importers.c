@@ -652,6 +652,21 @@ static void test_nix_builder_shapes(const char *tmp_dir)
 	rime_recipe_free(&recipe);
 	free(toml);
 
+	/* Nested top-level lets resolve to the innermost binding. */
+	toml = import_nix_text(tmp_dir, "nested-let-shadow.nix",
+		"{ stdenv, fetchurl }:\n"
+		"let version = \"1\"; in\n"
+		"let version = \"2\"; in\n"
+		"stdenv.mkDerivation {\n"
+		"  pname = \"shadow\";\n"
+		"  inherit version;\n"
+		"  src = fetchurl { url = \"https://example.org/x-${version}.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.package.upstream_version, "2") == 0);
+	CHECK(strcmp(recipe.source.url, "https://example.org/x-2.tar.gz") == 0);
+	rime_recipe_free(&recipe);
+	free(toml);
+
 	/* let shadowing in source - should be blocked */
 	toml = import_nix_text(tmp_dir, "let-shadow.nix",
 		"{ stdenv, fetchurl }:\n"
@@ -659,10 +674,11 @@ static void test_nix_builder_shapes(const char *tmp_dir)
 		"stdenv.mkDerivation rec {\n"
 		"  pname = \"shadow\";\n"
 		"  version = \"2\";\n"
-		"  src = let version = \"3\"; in fetchurl { url = \"https://example.org/shadow-${version}.tar.gz\"; sha256 = \"" PLACEHOLDER_SHA "\"; };\n"
+		"  src = let version = \"3\"; in fetchurl { url = \"https://example.org/shadow-${version}.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
 		"}\n", &recipe);
 	CHECK(strstr(toml, "Nix src expression contains 'let'") != NULL);
 	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
 	rime_recipe_free(&recipe);
 	free(toml);
 }

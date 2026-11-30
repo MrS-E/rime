@@ -329,15 +329,13 @@ static bool node_is_attrset(TSNode node)
 
 static bool contains_node_type(TSNode node, const char *type)
 {
+	bool found = node_is(node, type);
 	uint32_t i;
 
-	if (node_is(node, type))
-		return true;
-	for (i = 0; i < ts_node_named_child_count(node); i++) {
-		if (contains_node_type(ts_node_named_child(node, i), type))
-			return true;
-	}
-	return false;
+	for (i = 0; !found && i < ts_node_named_child_count(node); i++)
+		found = contains_node_type(ts_node_named_child(node, i), type);
+
+	return found;
 }
 
 static TSNode field(TSNode node, const char *name)
