@@ -102,10 +102,18 @@ static int map_sqlite_err(sqlite3 *conn, int rc)
 		ret = -EACCES;
 		break;
 	case SQLITE_CANTOPEN:
-		if (ext == SQLITE_CANTOPEN_ISDIR)
+		if (ext == SQLITE_CANTOPEN_ISDIR) {
 			ret = -EISDIR;
-		else
-			ret = -EIO;
+		} else {
+			int syserr = conn ? sqlite3_system_errno(conn) : 0;
+
+			if (syserr == EACCES || syserr == EPERM)
+				ret = -EACCES;
+			else if (syserr == EROFS)
+				ret = -EROFS;
+			else
+				ret = -EIO;
+		}
 		break;
 	default:
 		ret = -EIO;
@@ -368,8 +376,24 @@ int rime_db_open(struct rime_db **out, const char *db_path, bool read_only)
 
 	if (read_only) {
 		ret = exec_sql_do(db, "SELECT 1 FROM sqlite_master LIMIT 1;");
-		if (ret < 0)
+		if (ret < 0) {
+			if (ret == -EIO) {
+				char parent[PATH_MAX];
+				const char *slash = strrchr(db_path, '/');
+
+				if (slash && slash > db_path &&
+				    (size_t)(slash - db_path) < sizeof(parent)) {
+					memcpy(parent, db_path,
+					       (size_t)(slash - db_path));
+					parent[slash - db_path] = '\0';
+					if ((access(parent, W_OK) != 0 ||
+					     access(db_path, W_OK) != 0) &&
+					    (errno == EACCES || errno == EPERM))
+						ret = -EACCES;
+				}
+			}
 			goto out_close;
+		}
 	} else {
 		ret = exec_sql_do(db, "PRAGMA journal_mode = WAL;");
 		if (ret < 0)

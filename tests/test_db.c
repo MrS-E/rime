@@ -359,6 +359,10 @@ static int test_opposite_scope_unreadable(const char *tmp_root)
 	struct rime_db_app conflict = { 0 };
 	bool found = false;
 	bool chmod_applied = false;
+	bool dir_chmod_applied = false;
+	char wal_path[PATH_MAX];
+	char shm_path[PATH_MAX];
+	struct stat st;
 	struct rime_db_app global_app = {
 		.token = "firefox",
 		.install_type = "app",
@@ -393,6 +397,36 @@ static int test_opposite_scope_unreadable(const char *tmp_root)
 		CHECK(!found);
 		CHECK(chmod(global_paths.db_path, 0644) == 0);
 		chmod_applied = false;
+
+		/*
+		 * WAL DB with absent -wal/-shm sidefiles inside an unwritable
+		 * var/ directory must fail closed with -EACCES rather than
+		 * treating the opposite scope as empty.
+		 */
+		snprintf(wal_path, sizeof(wal_path), "%s-wal",
+			 global_paths.db_path);
+		snprintf(shm_path, sizeof(shm_path), "%s-shm",
+			 global_paths.db_path);
+		(void)unlink(wal_path);
+		(void)unlink(shm_path);
+		CHECK(lstat(wal_path, &st) < 0 && errno == ENOENT);
+		CHECK(lstat(shm_path, &st) < 0 && errno == ENOENT);
+
+		CHECK(chmod(global_paths.db_path, 0444) == 0);
+		chmod_applied = true;
+		CHECK(chmod(global_paths.var_dir, 0555) == 0);
+		dir_chmod_applied = true;
+		CHECK(rime_db_open_opposite(&opp, RIME_SCOPE_USER) == -EACCES);
+		CHECK(opp == NULL);
+		CHECK(rime_db_check_opposite_bundle_id(RIME_SCOPE_USER,
+						       "org.mozilla.firefox",
+						       &conflict,
+						       &found) == -EACCES);
+		CHECK(!found);
+		CHECK(chmod(global_paths.var_dir, 0755) == 0);
+		dir_chmod_applied = false;
+		CHECK(chmod(global_paths.db_path, 0644) == 0);
+		chmod_applied = false;
 	}
 
 	/* Corrupt non-SQLite DB file must fail closed even as root */
@@ -421,6 +455,8 @@ static int test_opposite_scope_unreadable(const char *tmp_root)
 					       &conflict, &found) == -EISDIR);
 	CHECK(!found);
 out:
+	if (dir_chmod_applied)
+		(void)chmod(global_paths.var_dir, 0755);
 	if (chmod_applied)
 		(void)chmod(global_paths.db_path, 0644);
 	(void)unsetenv("RIME_USER_ROOT");
