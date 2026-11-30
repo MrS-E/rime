@@ -100,6 +100,117 @@ static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
 	return fwrite(ptr, size, nmemb, fp);
 }
 
+struct mem_buf {
+	char *data;
+	size_t len;
+	size_t cap;
+};
+
+static size_t write_mem_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
+{
+	struct mem_buf *mb = userdata;
+	size_t total = size * nmemb;
+	char *new_data;
+	size_t new_cap;
+
+	if (size != 0 && total / size != nmemb)
+		return 0;
+	if (total > (size_t)(64 * 1024 * 1024) - mb->len)
+		return 0;
+
+	if (mb->len + total + 1 > mb->cap) {
+		new_cap = mb->cap == 0 ? 4096 : mb->cap * 2;
+		while (new_cap < mb->len + total + 1)
+			new_cap *= 2;
+		new_data = realloc(mb->data, new_cap);
+		if (!new_data)
+			return 0;
+		mb->data = new_data;
+		mb->cap = new_cap;
+	}
+
+	memcpy(mb->data + mb->len, ptr, total);
+	mb->len += total;
+	mb->data[mb->len] = '\0';
+	return total;
+}
+
+int rime_fetch_url_to_buf(const char *url, char **out_buf, size_t *out_len,
+			  char *err, size_t err_cap)
+{
+	int ret = 0;
+	CURL *curl = NULL;
+	CURLcode crc;
+	struct mem_buf mb = { NULL, 0, 0 };
+	char curl_err[CURL_ERROR_SIZE];
+	long http_code = 0;
+
+	if (!url || !out_buf) {
+		ret = -EINVAL;
+		goto out;
+	}
+	*out_buf = NULL;
+	if (out_len)
+		*out_len = 0;
+
+	if (!curl_global_ready) {
+		if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
+			set_err(err, err_cap, "curl_global_init failed");
+			ret = -EIO;
+			goto out;
+		}
+		curl_global_ready = true;
+	}
+
+	curl = curl_easy_init();
+	if (!curl) {
+		set_err(err, err_cap, "curl_easy_init failed");
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	curl_err[0] = '\0';
+	curl_easy_setopt(curl, CURLOPT_URL, url);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+	curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, "rime/0.1");
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_mem_cb);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &mb);
+	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curl_err);
+
+	crc = curl_easy_perform(curl);
+	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+	if (crc != CURLE_OK) {
+		set_err(err, err_cap, "fetch %s failed (HTTP %ld): %s",
+			url, http_code,
+			curl_err[0] ? curl_err : curl_easy_strerror(crc));
+		ret = -EIO;
+		goto out_cleanup;
+	}
+
+	if (!mb.data) {
+		mb.data = strdup("");
+		if (!mb.data) {
+			ret = -ENOMEM;
+			goto out_cleanup;
+		}
+	}
+
+	*out_buf = mb.data;
+	if (out_len)
+		*out_len = mb.len;
+	mb.data = NULL;
+
+out_cleanup:
+	free(mb.data);
+	curl_easy_cleanup(curl);
+out:
+	return ret;
+}
+
 static int download_to_file_do(const char *url, const char *tmp_path,
 			       char *err, size_t err_cap)
 {

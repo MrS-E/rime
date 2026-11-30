@@ -1,5 +1,9 @@
 #include "cask/cask.h"
+#include "import/brew_cask.h"
+#include "import/brew_formula.h"
+#include "import/nix_ast.h"
 #include "cli/cli.h"
+#include "core/fs.h"
 #include "core/scope.h"
 #include "db/db.h"
 #include "recipe/recipe.h"
@@ -1486,6 +1490,103 @@ out:
 	return ret;
 }
 
+static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	const char *kind = NULL;
+	const char *target = NULL;
+	const char *out_path = NULL;
+	char *toml_buf = NULL;
+	size_t toml_len = 0;
+	char errbuf[256];
+	int i;
+
+	for (i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "-h") == 0 ||
+		    strcmp(argv[i], "--help") == 0) {
+			print_usage(out);
+			goto out;
+		} else if (strcmp(argv[i], "-o") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(err, "rime import: -o requires a path\n");
+				ret = -EINVAL;
+				goto out;
+			}
+			out_path = argv[++i];
+		} else if (strncmp(argv[i], "-o=", 3) == 0) {
+			out_path = argv[i] + 3;
+		} else if (argv[i][0] == '-') {
+			fprintf(err, "rime import: unknown option '%s'\n",
+				argv[i]);
+			ret = -EINVAL;
+			goto out;
+		} else if (!kind) {
+			kind = argv[i];
+		} else if (!target) {
+			target = argv[i];
+		} else {
+			fprintf(err, "rime import: unexpected argument '%s'\n",
+				argv[i]);
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+
+	if (!kind || !target) {
+		fprintf(err,
+			"Usage: rime import <brew-cask|brew-formula|nix> <target> [-o out.toml]\n");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	errbuf[0] = '\0';
+	if (strcmp(kind, "brew-cask") == 0) {
+		ret = rime_import_brew_cask(target, &toml_buf, &toml_len,
+					    errbuf, sizeof(errbuf));
+	} else if (strcmp(kind, "brew-formula") == 0) {
+		ret = rime_import_brew_formula(target, &toml_buf, &toml_len,
+					       errbuf, sizeof(errbuf));
+	} else if (strcmp(kind, "nix") == 0) {
+		ret = rime_import_nix(target, &toml_buf, &toml_len,
+				      errbuf, sizeof(errbuf));
+	} else {
+		fprintf(err, "rime import: unknown importer '%s'\n", kind);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (ret != 0) {
+		fprintf(err, "rime import: %s\n",
+			errbuf[0] ? errbuf : strerror(-ret));
+		goto out;
+	}
+
+	if (out_path) {
+		FILE *fp = fopen(out_path, "wb");
+
+		if (!fp) {
+			ret = -errno;
+			fprintf(err, "rime import: failed to write %s: %s\n",
+				out_path, strerror(-ret));
+			goto out_free;
+		}
+		if (toml_len > 0 && fwrite(toml_buf, 1, toml_len, fp) != toml_len) {
+			ret = -EIO;
+			fclose(fp);
+			fprintf(err, "rime import: failed to write %s\n", out_path);
+			goto out_free;
+		}
+		fclose(fp);
+	} else {
+		fwrite(toml_buf, 1, toml_len, out);
+	}
+
+out_free:
+	free(toml_buf);
+out:
+	return ret;
+}
+
 int rime_cli_run(int argc, char **argv, FILE *out, FILE *err)
 {
 	int ret = 0;
@@ -1523,9 +1624,7 @@ int rime_cli_run(int argc, char **argv, FILE *out, FILE *err)
 	} else if (strcmp(cmd, "outdated") == 0) {
 		ret = cmd_outdated(argc, argv, out, err);
 	} else if (strcmp(cmd, "import") == 0) {
-		fprintf(err, "rime: subcommand '%s' is not implemented yet\n",
-			cmd);
-		ret = -ENOSYS;
+		ret = cmd_import(argc, argv, out, err);
 	} else {
 		fprintf(err, "rime: unknown command '%s'\n", cmd);
 		print_usage(err);

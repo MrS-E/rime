@@ -17,9 +17,14 @@ endif()
 add_library(rime_third_party STATIC
 	third_party/tomlc99/toml.c
 	third_party/yyjson/yyjson.c
+	third_party/tree-sitter/src/lib.c
+	third_party/tree-sitter-nix/src/parser.c
+	third_party/tree-sitter-nix/src/scanner.c
 )
 target_include_directories(rime_third_party PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party/tree-sitter/include
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party/tree-sitter-nix/src
 )
 target_compile_options(rime_third_party PRIVATE -w)
 
@@ -41,6 +46,9 @@ add_library(rime_core STATIC
 	src/cask/plist.c
 	src/cask/extract.c
 	src/cask/cask.c
+	src/import/brew_cask.c
+	src/import/brew_formula.c
+	src/import/nix_ast.c
 	src/cli/cli.c
 )
 target_include_directories(rime_core PUBLIC
@@ -105,3 +113,11 @@ target_compile_definitions(test_cask PRIVATE
 target_link_libraries(test_cask PRIVATE rime_core)
 add_test(NAME test_cask COMMAND test_cask)
 set_tests_properties(test_cask PROPERTIES TIMEOUT 30)
+
+add_executable(test_importers tests/test_importers.c)
+target_compile_options(test_importers PRIVATE -Wall -Wextra)
+target_compile_definitions(test_importers PRIVATE
+	RIME_BIN_PATH="$<TARGET_FILE:rime>"
+)
+target_link_libraries(test_importers PRIVATE rime_core)
+add_test(NAME test_importers COMMAND test_importers)
