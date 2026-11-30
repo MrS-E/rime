@@ -2155,32 +2155,83 @@ out:
 	return ret;
 }
 
+static int count_store_entries(const char *store_dir, size_t *out_count)
+{
+	int ret = 0;
+	DIR *d = opendir(store_dir);
+	struct dirent *ent;
+	size_t n = 0;
+
+	*out_count = 0;
+	if (!d) {
+		if (errno == ENOENT)
+			goto out;
+		ret = -errno;
+		goto out;
+	}
+
+	while ((ent = readdir(d)) != NULL) {
+		if (strcmp(ent->d_name, ".") == 0 ||
+		    strcmp(ent->d_name, "..") == 0)
+			continue;
+		n++;
+	}
+	closedir(d);
+	*out_count = n;
+out:
+	return ret;
+}
+
 static int test_hardlink_rejection_end_to_end(const char *tmp_root,
 					      const char *rec_dir)
 {
 	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char store_dir[PATH_MAX];
+	char bin_hlm[PATH_MAX];
 	char ext_file[PATH_MAX];
+	char ext_macho_src[PATH_MAX];
+	char ext_macho[PATH_MAX];
 	char empty_dir[PATH_MAX];
 	char empty_tgz[PATH_MAX];
 	char sha[RIME_SHA256_HEX_LEN + 1];
-	char rec_path[PATH_MAX];
+	char ext_sha_before[RIME_SHA256_HEX_LEN + 1];
+	char ext_sha_after[RIME_SHA256_HEX_LEN + 1];
+	char macho_sha_before[RIME_SHA256_HEX_LEN + 1];
+	char macho_sha_after[RIME_SHA256_HEX_LEN + 1];
+	char rec_plain[PATH_MAX];
+	char rec_macho[PATH_MAX];
 	char toml[4096];
-	struct stat st;
+	struct stat st_before;
+	struct stat st_after;
 	struct rime_proc_result res = { 0 };
-	const char *const argv[] = { RIME_BIN_PATH, "install", rec_path, NULL };
+	size_t store_entries = 0;
+	yyjson_doc *doc = NULL;
+	yyjson_val *root;
 
-	snprintf(ext_file, sizeof(ext_file), "%s/external_file", tmp_root);
-	write_text_file(ext_file, "content", 0644);
+	snprintf(user_root, sizeof(user_root), "%s/hl_user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/hl_global", tmp_root);
+	snprintf(store_dir, sizeof(store_dir), "%s/store", user_root);
+	snprintf(bin_hlm, sizeof(bin_hlm), "%s/bin/hlm", user_root);
 
-	snprintf(empty_dir, sizeof(empty_dir), "%s/empty_dir", tmp_root);
-	rime_fs_mkdir_p(empty_dir, 0755);
-	snprintf(empty_tgz, sizeof(empty_tgz), "%s/empty.tar.gz", tmp_root);
-	make_tar_gz(tmp_root, "empty_dir", empty_tgz, sha);
+	snprintf(empty_dir, sizeof(empty_dir), "%s/hl_empty_dir", tmp_root);
+	CHECK(rime_fs_mkdir_p(empty_dir, 0755) == 0);
+	snprintf(empty_tgz, sizeof(empty_tgz), "%s/hl_empty.tar.gz", tmp_root);
+	CHECK(make_tar_gz(tmp_root, "hl_empty_dir", empty_tgz, sha) == 0);
 
-	snprintf(rec_path, sizeof(rec_path), "%s/hardlink.toml", rec_dir);
+	/* 1. Plain external file hardlinked into staging root */
+	snprintf(ext_file, sizeof(ext_file), "%s/hl_external_file", tmp_root);
+	CHECK(write_text_file(ext_file, "content\n", 0644) == 0);
+	CHECK(stat(ext_file, &st_before) == 0);
+	CHECK((st_before.st_mode & 07777) == 0644);
+	CHECK(rime_sha256_file(ext_file, ext_sha_before) == 0);
+
+	snprintf(rec_plain, sizeof(rec_plain), "%s/hardlink_plain.toml",
+		 rec_dir);
 	snprintf(toml, sizeof(toml),
 		 "[package]\n"
-		 "name = \"hl\"\n"
+		 "name = \"hl_plain\"\n"
 		 "kind = \"cli\"\n"
 		 "upstream_version = \"1.0.0\"\n"
 		 "revision = 1\n\n"
@@ -2193,17 +2244,111 @@ static int test_hardlink_rejection_end_to_end(const char *tmp_root,
 		 "[outputs]\n"
 		 "bins = []\n",
 		 empty_tgz, sha, ext_file);
-	write_text_file(rec_path, toml, 0644);
+	CHECK(write_text_file(rec_plain, toml, 0644) == 0);
 
-	/* Run install - expect failure */
-	CHECK(run_cmd(argv, NULL, NULL, NULL, &res) == 0);
-	CHECK(res.exit_code != 0);
-	rime_proc_result_free(&res);
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", rec_plain, NULL
+		};
 
-	/* Check external inode unchanged */
-	CHECK(stat(ext_file, &st) == 0 && (st.st_mode & 0777) == 0644);
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		CHECK(res.stderr_buf != NULL);
+		CHECK(strstr(res.stderr_buf,
+			     "refusing hardlinked staged file") != NULL);
+		rime_proc_result_free(&res);
+	}
+
+	CHECK(stat(ext_file, &st_after) == 0);
+	CHECK(st_after.st_ino == st_before.st_ino);
+	CHECK((st_after.st_mode & 07777) == 0644);
+	CHECK(st_after.st_nlink == 1);
+	CHECK(rime_sha256_file(ext_file, ext_sha_after) == 0);
+	CHECK(strcmp(ext_sha_before, ext_sha_after) == 0);
+
+	/* 2. Read-only Mach-O with LC_RPATH hardlinked into staging bin/ */
+	snprintf(ext_macho_src, sizeof(ext_macho_src), "%s/hl_macho.c", tmp_root);
+	snprintf(ext_macho, sizeof(ext_macho), "%s/hl_external_macho", tmp_root);
+	CHECK(write_text_file(ext_macho_src, "int main(void) { return 0; }\n",
+			      0644) == 0);
+	{
+		const char *const argv[] = {
+			"/usr/bin/clang", "-O2",
+			"-Wl,-rpath,/opt/homebrew/lib",
+			ext_macho_src, "-o", ext_macho, NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, NULL, NULL, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(chmod(ext_macho, 0555) == 0);
+	CHECK(stat(ext_macho, &st_before) == 0);
+	CHECK((st_before.st_mode & 07777) == 0555);
+	CHECK(rime_sha256_file(ext_macho, macho_sha_before) == 0);
+
+	snprintf(rec_macho, sizeof(rec_macho), "%s/hardlink_macho.toml",
+		 rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"hl_macho\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin && /bin/ln %s $RIME_PREFIX/bin/hlm\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/hlm\"]\n",
+		 empty_tgz, sha, ext_macho);
+	CHECK(write_text_file(rec_macho, toml, 0644) == 0);
+
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", rec_macho, NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		CHECK(res.stderr_buf != NULL);
+		CHECK(strstr(res.stderr_buf,
+			     "refusing hardlinked staged file") != NULL);
+		rime_proc_result_free(&res);
+	}
+
+	CHECK(stat(ext_macho, &st_after) == 0);
+	CHECK(st_after.st_ino == st_before.st_ino);
+	CHECK((st_after.st_mode & 07777) == 0555);
+	CHECK(st_after.st_nlink == 1);
+	CHECK(rime_sha256_file(ext_macho, macho_sha_after) == 0);
+	CHECK(strcmp(macho_sha_before, macho_sha_after) == 0);
+
+	/* Verify zero store/staging/bin/DB leftovers */
+	CHECK(count_store_entries(store_dir, &store_entries) == 0);
+	CHECK(store_entries == 0);
+	CHECK(lstat(bin_hlm, &st_after) < 0 && errno == ENOENT);
+
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "list", "--json", NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		doc = yyjson_read(res.stdout_buf, res.stdout_len, 0);
+		CHECK(doc != NULL);
+		root = yyjson_doc_get_root(doc);
+		CHECK(yyjson_arr_size(yyjson_obj_get(root, "packages")) == 0);
+		yyjson_doc_free(doc);
+		doc = NULL;
+		rime_proc_result_free(&res);
+	}
 
 out:
+	yyjson_doc_free(doc);
 	rime_proc_result_free(&res);
 	return ret;
 }

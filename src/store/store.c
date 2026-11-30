@@ -576,9 +576,9 @@ out:
 	return ret;
 }
 
-static int validate_staging_symlinks_walk(const char *root_dir,
-					  const char *rel_prefix,
-					  char *err, size_t err_cap)
+static int validate_staging_tree_walk(const char *root_dir,
+				    const char *rel_prefix,
+				    char *err, size_t err_cap)
 {
 	int ret = 0;
 	char cur_dir[PATH_MAX];
@@ -653,9 +653,17 @@ static int validate_staging_symlinks_walk(const char *root_dir,
 								 err, err_cap);
 			if (ret < 0)
 				break;
+		} else if (S_ISREG(st.st_mode)) {
+			if (st.st_nlink > 1) {
+				set_err(err, err_cap,
+					"refusing hardlinked staged file '%s' (nlink=%u)",
+					rel, (unsigned int)st.st_nlink);
+				ret = -EXDEV;
+				break;
+			}
 		} else if (S_ISDIR(st.st_mode)) {
-			ret = validate_staging_symlinks_walk(root_dir, rel,
-							     err, err_cap);
+			ret = validate_staging_tree_walk(root_dir, rel,
+							 err, err_cap);
 			if (ret < 0)
 				break;
 		}
@@ -674,7 +682,7 @@ static int verify_staged_outputs(const char *staging_dir,
 	size_t i;
 	size_t j;
 
-	ret = validate_staging_symlinks_walk(staging_dir, "", err, err_cap);
+	ret = validate_staging_tree_walk(staging_dir, "", err, err_cap);
 	if (ret < 0)
 		goto out;
 
