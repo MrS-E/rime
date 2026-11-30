@@ -1,6 +1,7 @@
 #include "cli/cli.h"
 #include "core/scope.h"
 #include "db/db.h"
+#include "store/store.h"
 #include "yyjson/yyjson.h"
 
 #include <errno.h>
@@ -13,6 +14,7 @@
 struct cli_opts {
 	enum rime_scope scope;
 	bool json;
+	bool force;
 	bool help;
 	bool version;
 };
@@ -23,11 +25,16 @@ static void print_usage(FILE *out)
 		"Usage: rime <command> [options]\n"
 		"\n"
 		"Commands:\n"
+		"  install <recipe.toml> [--scope=user|global] [--force]\n"
+		"  remove <pkg> [--scope=user|global] [--force]\n"
 		"  list [--scope=user|global] [--json]\n"
 		"  info <pkg> [--scope=user|global] [--json]\n"
+		"  gc [--scope=user|global] [--json]\n"
+		"  verify [--scope=user|global] [--json]\n"
 		"\n"
 		"Options:\n"
 		"  --scope=user|global   Target scope (default: user)\n"
+		"  --force               Force overwrite or removal\n"
 		"  --json                Emit machine-readable JSON output\n"
 		"  -h, --help            Show this help message\n"
 		"  -V, --version         Show rime version\n");
@@ -64,6 +71,8 @@ static int parse_common_flags(int argc, char **argv, int start_idx,
 
 		if (strcmp(arg, "--json") == 0) {
 			opts->json = true;
+		} else if (strcmp(arg, "--force") == 0) {
+			opts->force = true;
 		} else if (strcmp(arg, "-h") == 0 ||
 			   strcmp(arg, "--help") == 0) {
 			opts->help = true;
@@ -845,6 +854,306 @@ out:
 	return ret;
 }
 
+static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts = { .scope = RIME_SCOPE_USER };
+	const char *pos[1] = { NULL };
+	size_t n_pos = 0;
+	struct rime_paths paths;
+	char err_buf[512] = { 0 };
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos, 1, &n_pos, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out;
+	}
+
+	if (opts.version) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+		goto out;
+	}
+
+	if (n_pos != 1) {
+		fprintf(err, "rime: install requires <recipe.toml>\n");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime: failed to resolve %s scope paths\n",
+			rime_scope_name(opts.scope));
+		goto out;
+	}
+
+	ret = rime_store_install_recipe_file(&paths, pos[0], opts.force,
+					     err_buf, sizeof(err_buf));
+	if (ret < 0) {
+		fprintf(err, "rime: install failed: %s\n",
+			err_buf[0] ? err_buf : strerror(-ret));
+		goto out;
+	}
+
+	fprintf(out, "Installed '%s' in %s scope\n",
+		pos[0], rime_scope_name(opts.scope));
+out:
+	return ret;
+}
+
+static int cmd_remove(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts = { .scope = RIME_SCOPE_USER };
+	const char *pos[1] = { NULL };
+	size_t n_pos = 0;
+	struct rime_paths paths;
+	char err_buf[512] = { 0 };
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos, 1, &n_pos, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out;
+	}
+
+	if (opts.version) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+		goto out;
+	}
+
+	if (n_pos != 1) {
+		fprintf(err, "rime: remove requires <pkg>\n");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime: failed to resolve %s scope paths\n",
+			rime_scope_name(opts.scope));
+		goto out;
+	}
+
+	ret = rime_store_remove_pkg(&paths, pos[0], opts.force,
+				    err_buf, sizeof(err_buf));
+	if (ret < 0) {
+		fprintf(err, "rime: remove failed: %s\n",
+			err_buf[0] ? err_buf : strerror(-ret));
+		goto out;
+	}
+
+	fprintf(out, "Removed '%s' from %s scope\n",
+		pos[0], rime_scope_name(opts.scope));
+out:
+	return ret;
+}
+
+static int build_gc_json(enum rime_scope scope, const struct rime_gc_result *res,
+			 char **out_json)
+{
+	int ret = 0;
+	yyjson_mut_doc *doc = NULL;
+	yyjson_mut_val *root;
+	yyjson_mut_val *arr;
+	char *str = NULL;
+	size_t i;
+	bool ok = true;
+
+	*out_json = NULL;
+	doc = yyjson_mut_doc_new(NULL);
+	if (!doc) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	root = yyjson_mut_obj(doc);
+	arr = yyjson_mut_arr(doc);
+	if (!root || !arr) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	yyjson_mut_doc_set_root(doc, root);
+
+	ok = ok && yyjson_mut_obj_add_strcpy(doc, root, "scope",
+					     rime_scope_name(scope));
+	ok = ok && yyjson_mut_obj_add_uint(doc, root, "removed_count",
+					   res->removed_count);
+	ok = ok && yyjson_mut_obj_add_uint(doc, root, "kept_count",
+					   res->kept_count);
+	for (i = 0; i < res->removed_count && ok; i++)
+		ok = ok && yyjson_mut_arr_add_strcpy(doc, arr,
+						     res->removed_ids[i]);
+	ok = ok && yyjson_mut_obj_add_val(doc, root, "removed_store_ids", arr);
+	if (!ok) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+	if (!str) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	*out_json = str;
+out_free:
+	yyjson_mut_doc_free(doc);
+out:
+	return ret;
+}
+
+static int cmd_gc(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts = { .scope = RIME_SCOPE_USER };
+	const char *pos[1] = { NULL };
+	size_t n_pos = 0;
+	struct rime_paths paths;
+	struct rime_gc_result res = { 0 };
+	char err_buf[512] = { 0 };
+	size_t i;
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos, 0, &n_pos, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out;
+	}
+
+	if (opts.version) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+		goto out;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime: failed to resolve %s scope paths\n",
+			rime_scope_name(opts.scope));
+		goto out;
+	}
+
+	ret = rime_store_gc(&paths, &res, err_buf, sizeof(err_buf));
+	if (ret < 0) {
+		fprintf(err, "rime: gc failed: %s\n",
+			err_buf[0] ? err_buf : strerror(-ret));
+		goto out_free;
+	}
+
+	if (opts.json) {
+		char *json_str = NULL;
+
+		ret = build_gc_json(opts.scope, &res, &json_str);
+		if (ret < 0) {
+			fprintf(err, "rime: gc json failed: %s\n",
+				strerror(-ret));
+			goto out_free;
+		}
+		fprintf(out, "%s\n", json_str);
+		free(json_str);
+	} else {
+		fprintf(out, "GC (%s): removed %zu, kept %zu\n",
+			rime_scope_name(opts.scope),
+			res.removed_count, res.kept_count);
+		for (i = 0; i < res.removed_count; i++)
+			fprintf(out, "  removed %s\n", res.removed_ids[i]);
+	}
+
+out_free:
+	rime_gc_result_free(&res);
+out:
+	return ret;
+}
+
+static int cmd_verify(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts = { .scope = RIME_SCOPE_USER };
+	const char *pos[1] = { NULL };
+	size_t n_pos = 0;
+	struct rime_paths paths;
+	struct rime_verify_result res = { 0 };
+	char err_buf[512] = { 0 };
+	int vret;
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos, 0, &n_pos, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out;
+	}
+
+	if (opts.version) {
+		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+		goto out;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime: failed to resolve %s scope paths\n",
+			rime_scope_name(opts.scope));
+		goto out;
+	}
+
+	vret = rime_store_verify(&paths, &res, err_buf, sizeof(err_buf));
+	if (opts.json) {
+		yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+		yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+		char *json_str = NULL;
+		bool ok = doc && root;
+
+		if (ok) {
+			yyjson_mut_doc_set_root(doc, root);
+			ok = ok && yyjson_mut_obj_add_strcpy(
+				doc, root, "scope",
+				rime_scope_name(opts.scope));
+			ok = ok && yyjson_mut_obj_add_uint(
+				doc, root, "packages_checked",
+				res.packages_checked);
+			ok = ok && yyjson_mut_obj_add_uint(
+				doc, root, "failures", res.failures);
+			if (err_buf[0])
+				ok = ok && yyjson_mut_obj_add_strcpy(
+					doc, root, "error", err_buf);
+		}
+		if (!ok) {
+			yyjson_mut_doc_free(doc);
+			fprintf(err, "rime: verify json failed: %s\n",
+				strerror(ENOMEM));
+			ret = -ENOMEM;
+			goto out;
+		}
+		json_str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+		yyjson_mut_doc_free(doc);
+		if (!json_str) {
+			fprintf(err, "rime: verify json failed: %s\n",
+				strerror(ENOMEM));
+			ret = -ENOMEM;
+			goto out;
+		}
+		fprintf(out, "%s\n", json_str);
+		free(json_str);
+	} else if (vret == 0) {
+		fprintf(out, "Verified %zu package(s) in %s scope: OK\n",
+			res.packages_checked, rime_scope_name(opts.scope));
+	}
+
+	if (vret < 0) {
+		fprintf(err, "rime: verify failed: %s\n",
+			err_buf[0] ? err_buf : strerror(-vret));
+		ret = vret;
+	}
+out:
+	return ret;
+}
+
 int rime_cli_run(int argc, char **argv, FILE *out, FILE *err)
 {
 	int ret = 0;
@@ -867,13 +1176,19 @@ int rime_cli_run(int argc, char **argv, FILE *out, FILE *err)
 	} else if (strcmp(cmd, "-V") == 0 || strcmp(cmd, "--version") == 0 ||
 		   strcmp(cmd, "version") == 0) {
 		fprintf(out, "rime %s\n", RIME_VERSION_STR);
+	} else if (strcmp(cmd, "install") == 0) {
+		ret = cmd_install(argc, argv, out, err);
+	} else if (strcmp(cmd, "remove") == 0) {
+		ret = cmd_remove(argc, argv, out, err);
 	} else if (strcmp(cmd, "list") == 0) {
 		ret = cmd_list(argc, argv, out, err);
 	} else if (strcmp(cmd, "info") == 0) {
 		ret = cmd_info(argc, argv, out, err);
-	} else if (strcmp(cmd, "install") == 0 || strcmp(cmd, "remove") == 0 ||
-		   strcmp(cmd, "outdated") == 0 || strcmp(cmd, "gc") == 0 ||
-		   strcmp(cmd, "verify") == 0 || strcmp(cmd, "import") == 0) {
+	} else if (strcmp(cmd, "gc") == 0) {
+		ret = cmd_gc(argc, argv, out, err);
+	} else if (strcmp(cmd, "verify") == 0) {
+		ret = cmd_verify(argc, argv, out, err);
+	} else if (strcmp(cmd, "outdated") == 0 || strcmp(cmd, "import") == 0) {
 		fprintf(err, "rime: subcommand '%s' is not implemented yet\n",
 			cmd);
 		ret = -ENOSYS;

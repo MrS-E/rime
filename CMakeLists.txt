@@ -32,7 +32,12 @@ add_library(rime_core STATIC
 	src/db/db.c
 	src/recipe/recipe.c
 	src/recipe/recipe_serialize.c
+	src/fetch/fetch.c
+	src/build/builder.c
+	src/macho/macho.c
+	src/macho/relocate.c
 	src/store/hash_input.c
+	src/store/store.c
 	src/cli/cli.c
 )
 target_include_directories(rime_core PUBLIC
@@ -79,3 +84,12 @@ target_compile_definitions(test_cli PRIVATE
 )
 target_link_libraries(test_cli PRIVATE rime_core)
 add_test(NAME test_cli COMMAND test_cli)
+
+add_executable(test_cli_build tests/test_cli_build.c)
+target_compile_options(test_cli_build PRIVATE -Wall -Wextra)
+target_compile_definitions(test_cli_build PRIVATE
+	RIME_BIN_PATH="$<TARGET_FILE:rime>"
+)
+target_link_libraries(test_cli_build PRIVATE rime_core)
+add_test(NAME test_cli_build COMMAND test_cli_build)
+set_tests_properties(test_cli_build PROPERTIES TIMEOUT 30)

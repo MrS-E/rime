@@ -79,6 +79,8 @@ int rime_db_get_package_system_deps(struct rime_db *db, const char *store_id,
 				    char ***out_libs, size_t *out_count);
 int rime_db_list_packages(struct rime_db *db,
 			  struct rime_db_package **out_pkgs, size_t *out_count);
+int rime_db_set_installed_on_request(struct rime_db *db, const char *store_id,
+				     bool installed_on_request);
 int rime_db_delete_package(struct rime_db *db, const char *store_id);
 
 int rime_db_insert_app(struct rime_db *db, const struct rime_db_app *app,
