@@ -440,6 +440,186 @@ static bool is_allowed_library_subpath(const char *lib_path)
 	return allowed;
 }
 
+static bool is_allowed_home_library_subpath(const char *rel)
+{
+	static const char *const allowed_subs[] = {
+		"Library/Application Support/",
+		"Library/Caches/",
+		"Library/Preferences/",
+		"Library/Logs/",
+		"Library/Containers/",
+		"Library/Group Containers/",
+		"Library/Saved Application State/",
+		"Library/LaunchAgents/",
+		"Library/WebKit/",
+		"Library/HTTPStorages/",
+		"Library/Cookies/",
+		"Library/Application Scripts/",
+		"Library/PreferencePanes/",
+		"Library/Screen Savers/",
+		"Library/QuickLook/",
+		"Library/Internet Plug-Ins/",
+		"Library/Audio/Plug-Ins/Components/",
+		"Library/Audio/Plug-Ins/VST/",
+		"Library/Audio/Plug-Ins/VST3/",
+		"Library/Audio/Plug-Ins/HAL/",
+		"Library/SyncedPreferences/",
+		"Library/SplashBoard/Snapshots/",
+		NULL
+	};
+	bool allowed = false;
+	size_t i;
+
+	for (i = 0; allowed_subs[i]; i++) {
+		size_t plen = strlen(allowed_subs[i]);
+
+		if (strncmp(rel, allowed_subs[i], plen) == 0) {
+			const char *tail = rel + plen;
+
+			if (tail[0] == '\0')
+				break;
+			if (strcmp(tail, "Apple") == 0 ||
+			    strncmp(tail, "Apple/", 6) == 0 ||
+			    strncmp(tail, "com.apple.", 10) == 0)
+				break;
+			if (strcmp(allowed_subs[i],
+				   "Library/Preferences/") == 0) {
+				if (strcmp(tail, "ByHost") == 0)
+					break;
+				if (strncmp(tail, "ByHost/", 7) == 0) {
+					const char *bh = tail + 7;
+
+					if (bh[0] == '\0' ||
+					    strcmp(bh, "Apple") == 0 ||
+					    strncmp(bh, "Apple/", 6) == 0 ||
+					    strncmp(bh, "com.apple.", 10) == 0)
+						break;
+				}
+			}
+			if (strcmp(allowed_subs[i],
+				   "Library/Application Support/") == 0) {
+				if (is_under_prefix(tail, "AddressBook") ||
+				    is_under_prefix(tail, "CallHistoryDB") ||
+				    is_under_prefix(tail, "CloudDocs") ||
+				    is_under_prefix(tail, "CrashReporter") ||
+				    is_under_prefix(tail, "Dock") ||
+				    is_under_prefix(tail, "FileProvider") ||
+				    is_under_prefix(tail, "Knowledge") ||
+				    is_under_prefix(tail, "MobileSync") ||
+				    is_under_prefix(tail, "SyncServices"))
+					break;
+			}
+			if (strcmp(allowed_subs[i],
+				   "Library/Cookies/") == 0 &&
+			    strcmp(tail, "Cookies.binarycookies") == 0)
+				break;
+			allowed = true;
+			break;
+		}
+	}
+
+	return allowed;
+}
+
+static bool is_protected_home_rel(const char *rel, const char *canon,
+				  const char *real_apps_dir)
+{
+	static const char *const user_data_trees[] = {
+		"Desktop", "Documents", "Downloads", "Movies",
+		"Music", "Pictures", "Public", "Sites", NULL
+	};
+	static const char *const sensitive_dot_trees[] = {
+		".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker",
+		".password-store", ".Trash", ".lldb", ".cups", ".MacOSX",
+		".zsh_sessions", ".zsh_history", ".bash_history", ".sh_history",
+		".lesshst", ".python_history", ".node_repl_history",
+		".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
+		".bashrc", ".bash_profile", ".bash_login", ".bash_logout",
+		".profile", ".netrc", ".git-credentials", ".gitconfig",
+		".npmrc", ".pypirc", ".gemrc", ".CFUserTextEncoding",
+		".DS_Store", ".local/rime", ".local/bin", ".local/lib",
+		".local/include", ".local/share/Trash",
+		".cargo/credentials", ".cargo/credentials.toml", NULL
+	};
+	static const char *const sensitive_dot_exact[] = {
+		".config", ".cache", ".local", ".local/share",
+		".local/state", ".cargo", ".rustup", ".pyenv",
+		".nvm", ".rbenv", ".conda", ".m2", ".gradle", NULL
+	};
+	bool prot = false;
+	size_t i;
+
+	if (!rel || rel[0] == '\0') {
+		prot = true;
+		goto out;
+	}
+
+	/* Refuse every direct non-dot child of HOME */
+	if (strchr(rel, '/') == NULL && rel[0] != '.') {
+		prot = true;
+		goto out;
+	}
+
+	for (i = 0; user_data_trees[i]; i++) {
+		if (is_under_prefix(rel, user_data_trees[i])) {
+			prot = true;
+			goto out;
+		}
+	}
+
+	for (i = 0; sensitive_dot_trees[i]; i++) {
+		if (is_under_prefix(rel, sensitive_dot_trees[i])) {
+			prot = true;
+			goto out;
+		}
+	}
+
+	for (i = 0; sensitive_dot_exact[i]; i++) {
+		if (strcmp(rel, sensitive_dot_exact[i]) == 0) {
+			prot = true;
+			goto out;
+		}
+	}
+
+	if (is_under_prefix(rel, "Library")) {
+		if (!is_allowed_home_library_subpath(rel))
+			prot = true;
+		goto out;
+	}
+
+	if (is_under_prefix(rel, "Applications")) {
+		const char *tail = rel + strlen("Applications");
+
+		if (tail[0] != '/') {
+			prot = true;
+			goto out;
+		}
+		tail++;
+		if (tail[0] == '\0' ||
+		    is_under_prefix(tail, "Utilities") ||
+		    is_under_prefix(tail, "Safari.app") ||
+		    is_under_prefix(tail, "App Store.app") ||
+		    is_under_prefix(tail, "System Settings.app") ||
+		    strcmp(tail, "Apple") == 0 ||
+		    strncmp(tail, "Apple/", 6) == 0 ||
+		    strncmp(tail, "com.apple.", 10) == 0)
+			prot = true;
+		goto out;
+	}
+
+	/*
+	 * Reject any other non-dot path inside HOME unless it lives under
+	 * apps_dir (when apps_dir itself is inside HOME).
+	 */
+	if (rel[0] != '.' &&
+	    (!real_apps_dir || real_apps_dir[0] == '\0' ||
+	     !is_under_prefix(canon, real_apps_dir) ||
+	     strcmp(canon, real_apps_dir) == 0))
+		prot = true;
+out:
+	return prot;
+}
+
 static bool is_protected_canonical_path(const char *canon,
 					const char *real_home,
 					const struct rime_paths *paths)
@@ -453,14 +633,6 @@ static bool is_protected_canonical_path(const char *canon,
 		"/Applications/Utilities", "/Applications/Safari.app",
 		"/Applications/App Store.app",
 		"/Applications/System Settings.app", NULL
-	};
-	static const char *const home_rel_exact[] = {
-		"Library", "Applications", "Desktop", "Documents", "Downloads",
-		"Library/Application Support", "Library/Caches",
-		"Library/Preferences", "Library/Logs", "Library/Containers",
-		"Library/Group Containers", "Library/Saved Application State",
-		"Library/LaunchAgents", "Library/WebKit",
-		"Library/HTTPStorages", "Library/Cookies", NULL
 	};
 	char real_prefix[PATH_MAX] = { 0 };
 	char real_apps_dir[PATH_MAX] = { 0 };
@@ -557,20 +729,19 @@ static bool is_protected_canonical_path(const char *canon,
 		goto out;
 	}
 
-	if (real_home && real_home[0] != '\0') {
-		if (strcmp(canon, real_home) == 0) {
+	if (real_home && real_home[0] != '\0' &&
+	    is_under_prefix(canon, real_home)) {
+		const char *rel;
+
+		if (strcmp(canon, real_home) == 0 ||
+		    strcmp(real_home, "/") == 0) {
 			prot = true;
 			goto out;
 		}
-		for (i = 0; home_rel_exact[i]; i++) {
-			char cand[PATH_MAX];
-
-			snprintf(cand, sizeof(cand), "%s/%s",
-				 real_home, home_rel_exact[i]);
-			if (strcmp(canon, cand) == 0) {
-				prot = true;
-				goto out;
-			}
+		rel = canon + strlen(real_home) + 1;
+		if (is_protected_home_rel(rel, canon, real_apps_dir)) {
+			prot = true;
+			goto out;
 		}
 	}
 
@@ -600,7 +771,11 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 	char real_apps_dir[PATH_MAX] = { 0 };
 	char real_prefix[PATH_MAX] = { 0 };
 	char buf[PATH_MAX];
+	char parent[PATH_MAX];
+	char canon_parent[PATH_MAX];
 	char canon[PATH_MAX];
+	char *slash;
+	const char *leaf;
 	size_t len;
 	bool from_home = false;
 	const char *kind = is_zap ? "zap" : "delete";
@@ -610,7 +785,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 		out_resolved[0] = '\0';
 
 	if (!paths || !raw_path || raw_path[0] == '\0' ||
-	    has_ctrl_chars(raw_path)) {
+	    has_ctrl_chars(raw_path) || strstr(raw_path, "//") != NULL) {
 		set_err(err, err_cap, "invalid %s path", kind);
 		ret = -EINVAL;
 		goto out;
@@ -639,7 +814,11 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 			ret = -EPERM;
 			goto out;
 		}
-		n = snprintf(buf, sizeof(buf), "%s/%s", home, raw_path + 2);
+		if (strcmp(home, "/") == 0)
+			n = snprintf(buf, sizeof(buf), "/%s", raw_path + 2);
+		else
+			n = snprintf(buf, sizeof(buf), "%s/%s",
+				     home, raw_path + 2);
 		if (n < 0 || (size_t)n >= sizeof(buf)) {
 			ret = -ENAMETOOLONG;
 			goto out;
@@ -672,19 +851,56 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 		len--;
 	}
 
+	if (strcmp(buf, "/") == 0) {
+		set_err(err, err_cap, "refusing root %s path '%s'",
+			kind, raw_path);
+		ret = -EPERM;
+		goto out;
+	}
+
+	strcpy(parent, buf);
+	slash = strrchr(parent, '/');
+	if (!slash || slash[1] == '\0') {
+		set_err(err, err_cap, "invalid %s path '%s'", kind, raw_path);
+		ret = -EINVAL;
+		goto out;
+	}
+	leaf = slash + 1;
+	if (slash == parent)
+		parent[1] = '\0';
+	else
+		*slash = '\0';
+
 	canonicalize_best_effort(home, real_home, sizeof(real_home));
 	canonicalize_best_effort(paths->apps_dir, real_apps_dir,
 				 sizeof(real_apps_dir));
 	canonicalize_best_effort(paths->prefix, real_prefix,
 				 sizeof(real_prefix));
 
-	ret = canonicalize_with_deepest_ancestor(buf, canon, sizeof(canon),
+	/*
+	 * Canonicalize only the parent directory so a symlink leaf is never
+	 * followed to its target; lstat-safe rime_fs_rm_rf() will unlink the
+	 * symlink itself.
+	 */
+	ret = canonicalize_with_deepest_ancestor(parent, canon_parent,
+						 sizeof(canon_parent),
 						 err, err_cap);
 	if (ret < 0)
 		goto out;
 
+	if (strcmp(canon_parent, "/") == 0)
+		n = snprintf(canon, sizeof(canon), "/%s", leaf);
+	else
+		n = snprintf(canon, sizeof(canon), "%s/%s",
+			     canon_parent, leaf);
+	if (n < 0 || (size_t)n >= sizeof(canon)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
 	if (from_home) {
-		if (!is_under_prefix(canon, real_home) ||
+		if (!is_under_prefix(canon_parent, real_home) ||
+		    !is_under_prefix(canon, real_home) ||
 		    strcmp(canon, real_home) == 0) {
 			set_err(err, err_cap,
 				"unsafe symlink traversal in %s path '%s' (escapes HOME)",
@@ -693,7 +909,8 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 			goto out;
 		}
 	} else if (is_under_prefix(buf, paths->apps_dir)) {
-		if (!is_under_prefix(canon, real_apps_dir) ||
+		if (!is_under_prefix(canon_parent, real_apps_dir) ||
+		    !is_under_prefix(canon, real_apps_dir) ||
 		    strcmp(canon, real_apps_dir) == 0) {
 			set_err(err, err_cap,
 				"unsafe symlink traversal in %s path '%s' (escapes '%s')",
@@ -702,7 +919,8 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 			goto out;
 		}
 	} else if (is_under_prefix(buf, paths->prefix)) {
-		if (!is_under_prefix(canon, real_prefix) ||
+		if (!is_under_prefix(canon_parent, real_prefix) ||
+		    !is_under_prefix(canon, real_prefix) ||
 		    strcmp(canon, real_prefix) == 0) {
 			set_err(err, err_cap,
 				"unsafe symlink traversal in %s path '%s' (escapes '%s')",
@@ -721,9 +939,12 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 
 	if (paths->scope == RIME_SCOPE_USER) {
 		bool allowed = (from_home &&
+				is_under_prefix(canon_parent, real_home) &&
 				is_under_prefix(canon, real_home)) ||
-			       is_under_prefix(canon, real_apps_dir) ||
-			       is_under_prefix(canon, real_prefix);
+			       (is_under_prefix(canon_parent, real_apps_dir) &&
+				is_under_prefix(canon, real_apps_dir)) ||
+			       (is_under_prefix(canon_parent, real_prefix) &&
+				is_under_prefix(canon, real_prefix));
 		if (!allowed) {
 			set_err(err, err_cap,
 				"%s path '%s' is outside user scope",

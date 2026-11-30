@@ -1553,6 +1553,458 @@ out:
 	return ret;
 }
 
+static int write_app_recipe_rules(const char *recipe_path, const char *token,
+				  const char *version, const char *artifact,
+				  const char *archive_path, const char *sha256,
+				  const char *del_path,
+				  const char *zap_path1,
+				  const char *zap_path2)
+{
+	int ret = 0;
+	char toml[4096];
+	int n;
+
+	n = snprintf(toml, sizeof(toml),
+		     "[package]\n"
+		     "name = \"%s\"\n"
+		     "kind = \"cask\"\n"
+		     "upstream_version = \"%s\"\n"
+		     "revision = 1\n\n"
+		     "[source]\n"
+		     "url = \"file://%s\"\n"
+		     "sha256 = \"%s\"\n\n"
+		     "[cask]\n"
+		     "install_type = \"app\"\n"
+		     "artifact = \"%s\"\n"
+		     "%s%s%s"
+		     "%s%s%s%s%s",
+		     token, version, archive_path, sha256, artifact,
+		     del_path ? "delete = [\"" : "",
+		     del_path ? del_path : "",
+		     del_path ? "\"]\n" : "",
+		     zap_path1 ? "zap = [\"" : "",
+		     zap_path1 ? zap_path1 : "",
+		     (zap_path1 && zap_path2) ? "\", \"" : "",
+		     zap_path2 ? zap_path2 : "",
+		     zap_path1 ? "\"]\n" : "");
+	if (n < 0 || (size_t)n >= sizeof(toml)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	ret = rime_fs_write_file_atomic(recipe_path, toml, (size_t)n, 0644);
+out:
+	return ret;
+}
+
+static int test_zap_symlink_leaf_and_home_guards(const char *tmp_root)
+{
+	static const char *const blocked_home_paths[] = {
+		"~/Pictures",
+		"~/Pictures/Precious",
+		"~/Pictures/Precious/secret.txt",
+		"~/Music",
+		"~/Music/iTunes",
+		"~/Movies",
+		"~/Desktop",
+		"~/Documents",
+		"~/Downloads",
+		"~/Public",
+		"~/RandomDirectChild",
+		"~/RandomDirectChild/nested",
+		"~/.ssh",
+		"~/.ssh/id_ed25519",
+		"~/.gnupg",
+		"~/.gnupg/private-keys-v1.d",
+		"~/.aws",
+		"~/.aws/credentials",
+		"~/.kube/config",
+		"~/.zshrc",
+		"~/.gitconfig",
+		"~/.Trash",
+		"~/.config",
+		"~/.cache",
+		"~/.local",
+		"~/.local/share",
+		"~/.local/rime/var/rime.sqlite",
+		"~/Library",
+		"~/Library/Keychains",
+		"~/Library/Keychains/login.keychain-db",
+		"~/Library/Mobile Documents",
+		"~/Library/Mobile Documents/com~apple~CloudDocs/doc.txt",
+		"~/Library/Mail",
+		"~/Library/Mail/V10",
+		"~/Library/Safari",
+		"~/Library/Application Support",
+		"~/Library/Caches",
+		"~/Library/Preferences",
+		"~/Library/Preferences/com.apple.finder.plist",
+		"~/Library/Preferences/ByHost",
+		"~/Library/Application Support/AddressBook",
+		"~/Library/Application Support/MobileSync",
+		"~/Library/Cookies/Cookies.binarycookies",
+		"~/Applications",
+		NULL
+	};
+	static const char *const allowed_home_paths[] = {
+		"~/Library/Application Support/ValidApp",
+		"~/Library/Caches/com.example.ValidApp",
+		"~/Library/Preferences/com.example.ValidApp.plist",
+		"~/Library/Preferences/ByHost/com.example.ValidApp.1234.plist",
+		"~/Library/Logs/ValidApp",
+		"~/Library/Containers/com.example.ValidApp",
+		"~/Library/Group Containers/group.com.example.ValidApp",
+		"~/Library/Saved Application State/com.example.ValidApp.savedState",
+		"~/Library/WebKit/com.example.ValidApp",
+		"~/Library/HTTPStorages/com.example.ValidApp",
+		"~/Library/Cookies/com.example.ValidApp.binarycookies",
+		"~/.config/validapp",
+		"~/.cache/validapp",
+		"~/.local/share/validapp",
+		NULL
+	};
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char fake_home[PATH_MAX];
+	struct rime_paths user_paths;
+	struct rime_paths global_paths;
+	struct rime_proc_result res = { 0 };
+	char resolved[PATH_MAX];
+	char err[256];
+	char precious_dir[PATH_MAX];
+	char precious_file[PATH_MAX];
+	char unrelated_dir[PATH_MAX];
+	char unrelated_file[PATH_MAX];
+	char global_precious_dir[PATH_MAX];
+	char global_precious_file[PATH_MAX];
+	char ssh_dir[PATH_MAX];
+	char ssh_key[PATH_MAX];
+	char keychain_dir[PATH_MAX];
+	char keychain_file[PATH_MAX];
+	char mobile_dir[PATH_MAX];
+	char mobile_file[PATH_MAX];
+	char lib_sup[PATH_MAX];
+	char lib_cache[PATH_MAX];
+	char lib_logs[PATH_MAX];
+	char sym_zap_user[PATH_MAX];
+	char sym_zap_trail[PATH_MAX];
+	char sym_del_user[PATH_MAX];
+	char sym_zap_global[PATH_MAX];
+	char sym_del_global[PATH_MAX];
+	char src_u1[PATH_MAX];
+	char src_u2[PATH_MAX];
+	char src_g[PATH_MAX];
+	char src_bad[PATH_MAX];
+	char zip_u1[PATH_MAX];
+	char zip_u2[PATH_MAX];
+	char zip_g[PATH_MAX];
+	char zip_bad[PATH_MAX];
+	char rec_u1[PATH_MAX];
+	char rec_u2[PATH_MAX];
+	char rec_g[PATH_MAX];
+	char rec_bad[PATH_MAX];
+	char sha_u1[RIME_SHA256_HEX_LEN + 1];
+	char sha_u2[RIME_SHA256_HEX_LEN + 1];
+	char sha_g[RIME_SHA256_HEX_LEN + 1];
+	char sha_bad[RIME_SHA256_HEX_LEN + 1];
+	char abs_home_pictures[PATH_MAX];
+	char abs_home_ssh[PATH_MAX];
+	char abs_home_keychain[PATH_MAX];
+	char abs_home_valid[PATH_MAX];
+	struct stat st;
+	bool exists = false;
+	size_t i;
+
+	snprintf(user_root, sizeof(user_root), "%s/dl_user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/dl_global", tmp_root);
+	snprintf(fake_home, sizeof(fake_home), "%s/dl_home", tmp_root);
+	CHECK(rime_fs_mkdir_p(fake_home, 0755) == 0);
+	CHECK(setenv("RIME_USER_ROOT", user_root, 1) == 0);
+	CHECK(setenv("RIME_GLOBAL_ROOT", global_root, 1) == 0);
+	CHECK(setenv("HOME", fake_home, 1) == 0);
+	CHECK(rime_paths_init(&user_paths, RIME_SCOPE_USER) == 0);
+	CHECK(rime_paths_init(&global_paths, RIME_SCOPE_GLOBAL) == 0);
+	CHECK(rime_paths_ensure_dirs(&user_paths) == 0);
+	CHECK(rime_paths_ensure_dirs(&global_paths) == 0);
+
+	/* 1. Own-home guard validation in both user and global scopes */
+	for (i = 0; blocked_home_paths[i]; i++) {
+		CHECK(rime_cask_validate_zap_path(&user_paths,
+						  blocked_home_paths[i],
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  blocked_home_paths[i],
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+	}
+	for (i = 0; allowed_home_paths[i]; i++) {
+		CHECK(rime_cask_validate_zap_path(&user_paths,
+						  allowed_home_paths[i],
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) == 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  allowed_home_paths[i],
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) == 0);
+	}
+
+	snprintf(abs_home_pictures, sizeof(abs_home_pictures),
+		 "%s/Pictures/Precious", fake_home);
+	snprintf(abs_home_ssh, sizeof(abs_home_ssh), "%s/.ssh", fake_home);
+	snprintf(abs_home_keychain, sizeof(abs_home_keychain),
+		 "%s/Library/Keychains", fake_home);
+	snprintf(abs_home_valid, sizeof(abs_home_valid),
+		 "%s/Library/Application Support/ValidGlobalHome", fake_home);
+	CHECK(rime_cask_validate_zap_path(&global_paths, abs_home_pictures,
+					  resolved, sizeof(resolved),
+					  err, sizeof(err)) < 0);
+	CHECK(rime_cask_validate_zap_path(&global_paths, abs_home_ssh,
+					  resolved, sizeof(resolved),
+					  err, sizeof(err)) < 0);
+	CHECK(rime_cask_validate_zap_path(&global_paths, abs_home_keychain,
+					  resolved, sizeof(resolved),
+					  err, sizeof(err)) < 0);
+	CHECK(rime_cask_validate_zap_path(&global_paths, abs_home_valid,
+					  resolved, sizeof(resolved),
+					  err, sizeof(err)) == 0);
+
+	/* 2. Prepare targets that must survive symlink-leaf zap/delete & blocked zap */
+	snprintf(precious_dir, sizeof(precious_dir), "%s/Pictures/Precious",
+		 fake_home);
+	snprintf(precious_file, sizeof(precious_file), "%s/secret.txt",
+		 precious_dir);
+	snprintf(unrelated_dir, sizeof(unrelated_dir),
+		 "%s/Library/Application Support/UnrelatedApp", fake_home);
+	snprintf(unrelated_file, sizeof(unrelated_file), "%s/keep.txt",
+		 unrelated_dir);
+	snprintf(global_precious_dir, sizeof(global_precious_dir),
+		 "%s/global_precious", tmp_root);
+	snprintf(global_precious_file, sizeof(global_precious_file),
+		 "%s/precious.txt", global_precious_dir);
+	snprintf(ssh_dir, sizeof(ssh_dir), "%s/.ssh", fake_home);
+	snprintf(ssh_key, sizeof(ssh_key), "%s/id_ed25519", ssh_dir);
+	snprintf(keychain_dir, sizeof(keychain_dir), "%s/Library/Keychains",
+		 fake_home);
+	snprintf(keychain_file, sizeof(keychain_file), "%s/login.keychain-db",
+		 keychain_dir);
+	snprintf(mobile_dir, sizeof(mobile_dir), "%s/Library/Mobile Documents",
+		 fake_home);
+	snprintf(mobile_file, sizeof(mobile_file), "%s/doc.txt", mobile_dir);
+
+	CHECK(rime_fs_write_file_atomic(precious_file, "precious", 8,
+					0644) == 0);
+	CHECK(rime_fs_write_file_atomic(unrelated_file, "unrelated", 9,
+					0644) == 0);
+	CHECK(rime_fs_write_file_atomic(global_precious_file, "global-keep", 11,
+					0644) == 0);
+	CHECK(rime_fs_write_file_atomic(ssh_key, "private-key", 11,
+					0600) == 0);
+	CHECK(rime_fs_write_file_atomic(keychain_file, "keychain", 8,
+					0600) == 0);
+	CHECK(rime_fs_write_file_atomic(mobile_file, "icloud", 6,
+					0644) == 0);
+
+	snprintf(lib_sup, sizeof(lib_sup), "%s/Library/Application Support",
+		 fake_home);
+	snprintf(lib_cache, sizeof(lib_cache), "%s/Library/Caches", fake_home);
+	snprintf(lib_logs, sizeof(lib_logs), "%s/Library/Logs", fake_home);
+	CHECK(rime_fs_mkdir_p(lib_sup, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(lib_cache, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(lib_logs, 0755) == 0);
+
+	snprintf(sym_zap_user, sizeof(sym_zap_user), "%s/RevAppUser", lib_sup);
+	snprintf(sym_zap_trail, sizeof(sym_zap_trail), "%s/RevAppTrail",
+		 lib_cache);
+	snprintf(sym_del_user, sizeof(sym_del_user), "%s/RevAppDel", lib_logs);
+	snprintf(sym_zap_global, sizeof(sym_zap_global), "%s/RevAppGlobal",
+		 lib_sup);
+	snprintf(sym_del_global, sizeof(sym_del_global), "%s/HelperSym",
+		 global_paths.apps_dir);
+
+	CHECK(rime_fs_symlink_atomic(precious_dir, sym_zap_user) == 0);
+	CHECK(rime_fs_symlink_atomic(unrelated_dir, sym_zap_trail) == 0);
+	CHECK(rime_fs_symlink_atomic(precious_dir, sym_del_user) == 0);
+	CHECK(rime_fs_symlink_atomic(precious_dir, sym_zap_global) == 0);
+	CHECK(rime_fs_symlink_atomic(global_precious_dir, sym_del_global) == 0);
+
+	/* 3. User-scope remove --zap unlinks symlink leaves without deleting targets */
+	snprintf(src_u1, sizeof(src_u1), "%s/dl_src_u1", tmp_root);
+	snprintf(zip_u1, sizeof(zip_u1), "%s/dl_u1.zip", tmp_root);
+	snprintf(rec_u1, sizeof(rec_u1), "%s/dl_u1.toml", tmp_root);
+	CHECK(build_app_dir_fixture(src_u1, "SymZapUser.app",
+				    "com.example.SymZapUser", "1.0.0", "1",
+				    false) == 0);
+	CHECK(create_zip_from_dir(src_u1, zip_u1, sha_u1) == 0);
+	CHECK(write_app_recipe_rules(rec_u1, "symzapuser", "1.0.0",
+				     "SymZapUser.app", zip_u1, sha_u1,
+				     NULL,
+				     "~/Library/Application Support/RevAppUser",
+				     "~/Library/Caches/RevAppTrail/") == 0);
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", rec_u1, NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "--zap", "symzapuser", NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(lstat(sym_zap_user, &st) < 0 && errno == ENOENT);
+	CHECK(lstat(sym_zap_trail, &st) < 0 && errno == ENOENT);
+	CHECK(rime_fs_exists(precious_file, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(unrelated_file, &exists) == 0 && exists);
+
+	/* 4. User-scope plain remove (delete rule) unlinks symlink leaf safely */
+	snprintf(src_u2, sizeof(src_u2), "%s/dl_src_u2", tmp_root);
+	snprintf(zip_u2, sizeof(zip_u2), "%s/dl_u2.zip", tmp_root);
+	snprintf(rec_u2, sizeof(rec_u2), "%s/dl_u2.toml", tmp_root);
+	CHECK(build_app_dir_fixture(src_u2, "SymDelUser.app",
+				    "com.example.SymDelUser", "1.0.0", "1",
+				    false) == 0);
+	CHECK(create_zip_from_dir(src_u2, zip_u2, sha_u2) == 0);
+	CHECK(write_app_recipe_rules(rec_u2, "symdeluser", "1.0.0",
+				     "SymDelUser.app", zip_u2, sha_u2,
+				     "~/Library/Logs/RevAppDel",
+				     NULL, NULL) == 0);
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", rec_u2, NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "symdeluser", NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(lstat(sym_del_user, &st) < 0 && errno == ENOENT);
+	CHECK(rime_fs_exists(precious_file, &exists) == 0 && exists);
+
+	/* 5. Global-scope remove --zap unlinks delete & zap symlink leaves safely */
+	snprintf(src_g, sizeof(src_g), "%s/dl_src_g", tmp_root);
+	snprintf(zip_g, sizeof(zip_g), "%s/dl_g.zip", tmp_root);
+	snprintf(rec_g, sizeof(rec_g), "%s/dl_g.toml", tmp_root);
+	CHECK(build_app_dir_fixture(src_g, "SymZapGlobal.app",
+				    "com.example.SymZapGlobal", "1.0.0", "1",
+				    false) == 0);
+	CHECK(create_zip_from_dir(src_g, zip_g, sha_g) == 0);
+	CHECK(write_app_recipe_rules(
+		      rec_g, "symzapglobal", "1.0.0", "SymZapGlobal.app",
+		      zip_g, sha_g, sym_del_global,
+		      "~/Library/Application Support/RevAppGlobal",
+		      NULL) == 0);
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", rec_g, "--scope=global", NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "--zap", "symzapglobal",
+			"--scope=global", NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(lstat(sym_del_global, &st) < 0 && errno == ENOENT);
+	CHECK(lstat(sym_zap_global, &st) < 0 && errno == ENOENT);
+	CHECK(rime_fs_exists(global_precious_file, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(precious_file, &exists) == 0 && exists);
+
+	/* 6. Install and remove --zap both fail closed on protected home paths */
+	snprintf(src_bad, sizeof(src_bad), "%s/dl_src_bad", tmp_root);
+	snprintf(zip_bad, sizeof(zip_bad), "%s/dl_bad.zip", tmp_root);
+	snprintf(rec_bad, sizeof(rec_bad), "%s/dl_bad.toml", tmp_root);
+	CHECK(build_app_dir_fixture(src_bad, "BadZap.app",
+				    "com.example.BadZap", "1.0.0", "1",
+				    false) == 0);
+	CHECK(create_zip_from_dir(src_bad, zip_bad, sha_bad) == 0);
+	CHECK(write_app_recipe_rules(rec_bad, "badzap", "1.0.0", "BadZap.app",
+				     zip_bad, sha_bad,
+				     "~/Library/Keychains",
+				     "~/Pictures", "~/.ssh") == 0);
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", rec_bad, NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 1);
+		rime_proc_result_free(&res);
+	}
+	{
+		struct rime_db *db = NULL;
+		struct rime_db_app app = { 0 };
+		struct rime_db_uninstall_rule bad_rules[3] = {
+			{ .rule_kind = "delete",
+			  .value = "~/Library/Keychains" },
+			{ .rule_kind = "zap", .value = "~/Pictures" },
+			{ .rule_kind = "zap", .value = "~/.ssh" },
+		};
+		char app_target[PATH_MAX];
+
+		snprintf(app_target, sizeof(app_target), "%s/BadZap.app",
+			 user_paths.apps_dir);
+		app.token = "badzap";
+		app.install_type = "app";
+		app.target_path = app_target;
+		app.bundle_id = "com.example.BadZap";
+		app.upstream_version = "1.0.0";
+		app.recorded_bundle_short_version = "1.0.0";
+		app.recorded_bundle_version = "1";
+		app.src_url = zip_bad;
+		app.src_sha256 = sha_bad;
+		CHECK(rime_db_open(&db, user_paths.db_path, false) == 0);
+		CHECK(rime_db_begin(db) == 0);
+		CHECK(rime_db_insert_app(db, &app, bad_rules, 3) == 0);
+		CHECK(rime_db_commit(db) == 0);
+		rime_db_close(db);
+	}
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "--zap", "badzap", NULL
+		};
+		CHECK(run_rime(argv, user_root, global_root, fake_home,
+			       &res) == 0);
+		CHECK(res.exit_code == 1);
+		rime_proc_result_free(&res);
+	}
+	CHECK(rime_fs_exists(precious_file, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(ssh_key, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(keychain_file, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(mobile_file, &exists) == 0 && exists);
+out:
+	(void)unsetenv("RIME_USER_ROOT");
+	(void)unsetenv("RIME_GLOBAL_ROOT");
+	(void)unsetenv("HOME");
+	rime_proc_result_free(&res);
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -1566,7 +2018,8 @@ int main(void)
 
 	if (test_cask_lifecycle_quarantine_and_cross_scope(tmp_root) < 0 ||
 	    test_pkg_rejection_and_security_guards(tmp_root) < 0 ||
-	    test_cask_fixes_rollback_tar_pkgutil_and_global_zap(tmp_root) < 0) {
+	    test_cask_fixes_rollback_tar_pkgutil_and_global_zap(tmp_root) < 0 ||
+	    test_zap_symlink_leaf_and_home_guards(tmp_root) < 0) {
 		ret = 1;
 	}
 
