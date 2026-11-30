@@ -1,0 +1,11 @@
+{
+  "token": "wireshark",
+  "version": "4.4.0",
+  "url": "https://example.invalid/wireshark.dmg",
+  "sha256": "789",
+  "artifacts": [
+    { "pkg": ["Install ChmodBPF.pkg"] },
+    { "pkg": ["Add Wireshark to the system path.pkg"] },
+    { "app": ["Wireshark.app"] }
+  ]
+}

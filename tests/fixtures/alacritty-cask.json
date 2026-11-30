@@ -1,0 +1,11 @@
+{
+  "token": "alacritty",
+  "version": "0.13.2",
+  "url": "https://example.invalid/alacritty.dmg",
+  "sha256": "123",
+  "artifacts": [
+    { "app": ["Alacritty.app"] },
+    { "binary": ["$APPDIR/Alacritty.app/Contents/MacOS/alacritty", { "target": "/usr/local/bin/alacritty" }] },
+    { "binary": ["$APPDIR/Alacritty.app/Contents/Resources/61/alacritty", { "target": "/Users/user/.terminfo/61/alacritty" }] }
+  ]
+}

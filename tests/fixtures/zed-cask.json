@@ -1,0 +1,10 @@
+{
+  "token": "zed",
+  "version": "0.158.0",
+  "url": "https://example.invalid/zed.dmg",
+  "sha256": "456",
+  "artifacts": [
+    { "app": ["Zed.app"] },
+    { "binary": ["$APPDIR/Zed.app/Contents/MacOS/cli", { "target": "zed" }] }
+  ]
+}

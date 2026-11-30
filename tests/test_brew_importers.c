@@ -211,12 +211,14 @@ static int test_docker_desktop_targets(void)
 				  &toml_len, err, sizeof(err)) == 0);
 	CHECK(toml != NULL && toml_len == strlen(toml));
 	CHECK(count_occurrences(toml, "is an alias the recipe format cannot express") == 1);
-	CHECK(strstr(toml, "'/usr/local/bin/kubectl.docker' for") != NULL);
+	CHECK(strstr(toml, "'/usr/local/cli-plugins/docker-compose' for") != NULL);
 	CHECK(strstr(toml, "docker-credential-desktop' for") == NULL);
 	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
 	recipe_loaded = true;
-	CHECK(recipe.u.cask.binaries.count == 5);
-	CHECK(recipe.u.cask.delete_paths.count == 2);
+	CHECK(recipe.u.cask.binaries.count == 1);
+	CHECK(strcmp(recipe.u.cask.binaries.items[0],
+		     "Contents/Resources/bin/docker") == 0);
+	CHECK(recipe.u.cask.delete_paths.count == 0);
 
 out:
 	if (recipe_loaded)

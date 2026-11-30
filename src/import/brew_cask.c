@@ -315,45 +315,48 @@ static int parse_artifacts(yyjson_val *artifacts, struct rime_recipe *recipe,
 
 	yyjson_arr_foreach(artifacts, idx, max, entry) {
 		yyjson_val *v;
+		bool is_app = false;
+		bool is_pkg = false;
 
 		if (!yyjson_is_obj(entry))
 			continue;
 
 		v = yyjson_obj_get(entry, "app");
-		if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0 &&
-		    !*found_artifact) {
-			yyjson_val *first = yyjson_arr_get_first(v);
-
-			if (yyjson_is_str(first)) {
-				char *artifact = strdup(yyjson_get_str(first));
-
-				if (!artifact) {
-					ret = -ENOMEM;
-					goto out;
-				}
-				recipe->u.cask.install_type = RIME_CASK_APP;
-				free(recipe->u.cask.artifact);
-				recipe->u.cask.artifact = artifact;
-				*found_artifact = true;
-			}
-		}
+		if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0)
+			is_app = true;
 
 		v = yyjson_obj_get(entry, "pkg");
-		if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0 &&
-		    !*found_artifact) {
-			yyjson_val *first = yyjson_arr_get_first(v);
+		if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0)
+			is_pkg = true;
 
-			if (yyjson_is_str(first)) {
-				char *artifact = strdup(yyjson_get_str(first));
+		if (is_app || is_pkg) {
+			if (!*found_artifact) {
+				yyjson_val *v_app = yyjson_obj_get(entry, "app");
+				yyjson_val *v_pkg = yyjson_obj_get(entry, "pkg");
+				yyjson_val *first = NULL;
 
-				if (!artifact) {
-					ret = -ENOMEM;
-					goto out;
+				if (is_app) {
+					recipe->u.cask.install_type = RIME_CASK_APP;
+					first = yyjson_arr_get_first(v_app);
+				} else {
+					recipe->u.cask.install_type = RIME_CASK_PKG;
+					first = yyjson_arr_get_first(v_pkg);
 				}
-				recipe->u.cask.install_type = RIME_CASK_PKG;
-				free(recipe->u.cask.artifact);
-				recipe->u.cask.artifact = artifact;
-				*found_artifact = true;
+
+				if (yyjson_is_str(first)) {
+					char *artifact = strdup(yyjson_get_str(first));
+					if (!artifact) {
+						ret = -ENOMEM;
+						goto out;
+					}
+					free(recipe->u.cask.artifact);
+					recipe->u.cask.artifact = artifact;
+					*found_artifact = true;
+				}
+			} else {
+				ret = append_todo(todos, todo_len, todo_cap,
+					"# TODO(rime-import): ignored secondary artifact");
+				if (ret != 0) goto out;
 			}
 		}
 
@@ -481,6 +484,19 @@ out:
 	return ret;
 }
 
+static bool is_bin_like(const char *target)
+{
+	const char *base = path_base(target);
+
+	if (strcmp(base, target) == 0)
+		return true;
+
+	if (strstr(target, "/bin/") != NULL)
+		return true;
+
+	return false;
+}
+
 static int normalize_cask_binaries(struct rime_recipe *recipe,
 				   const struct rime_str_list *raw_binaries,
 				   const struct rime_str_list *targets,
@@ -494,6 +510,7 @@ static int normalize_cask_binaries(struct rime_recipe *recipe,
 	const char *app_name = artifact ? path_base(artifact) : "";
 	size_t app_len = strlen(app_name);
 	size_t appdir_len = strlen(APPDIR_PREFIX);
+	struct rime_str_list added_targets = {0};
 
 	for (i = 0; i < raw_binaries->count; i++) {
 		const char *raw = raw_binaries->items[i];
@@ -537,22 +554,35 @@ static int normalize_cask_binaries(struct rime_recipe *recipe,
 			continue;
 		}
 
+		if (*target != '\0') {
+			if (!is_bin_like(target) || strcmp(path_base(target), path_base(relative)) != 0) {
+				ret = append_alias_todo(alias_seen, target, raw,
+						todos, todo_len, todo_cap);
+				if (ret != 0)
+					goto out;
+				continue;
+			}
+			if (str_list_has(&added_targets, path_base(target))) {
+				char line[TODO_LINE_CAP];
+				snprintf(line, sizeof(line),
+					 "# TODO(rime-import): duplicate binary target '%s'", path_base(target));
+				ret = append_todo(todos, todo_len, todo_cap, line);
+				if (ret != 0) goto out;
+				continue;
+			}
+			ret = rime_str_list_push(&added_targets, path_base(target));
+			if (ret != 0) goto out;
+		}
+
 		if (!str_list_has(&recipe->u.cask.binaries, relative)) {
 			ret = rime_str_list_push(&recipe->u.cask.binaries,
 						 relative);
 			if (ret != 0)
 				goto out;
 		}
-
-		if (*target != '\0' &&
-		    strcmp(path_base(target), path_base(relative)) != 0) {
-			ret = append_alias_todo(alias_seen, target, raw,
-						todos, todo_len, todo_cap);
-			if (ret != 0)
-				goto out;
-		}
 	}
 out:
+	rime_str_list_free(&added_targets);
 	return ret;
 }
 
