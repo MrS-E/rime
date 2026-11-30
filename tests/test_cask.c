@@ -1130,6 +1130,22 @@ static int test_cask_fixes_rollback_tar_pkgutil_and_global_zap(
 			      "/", "Applications", "EscapeLink/secret.txt",
 			      pkg_root, resolved, sizeof(resolved),
 			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Applications", "Foo.app/Contents/.\xC5\xBFsh",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Applications", "Foo.app/Contents/.\xE2\x84\xAAube",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Applications", "Foo.app/Contents/.local/r\xC4\xB1me",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Applications/\xE2\x84\xAAube", "safe-file",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
 	}
 
 	/* 2. Global-scope zap/delete validation fails closed on system/other-user/aliases */
@@ -2073,6 +2089,7 @@ static int test_case_insensitive_guard_in_scope(const char *tmp_root,
 	char keep_ab[PATH_MAX];
 	char keep_kc[PATH_MAX];
 	char keep_db[PATH_MAX];
+	char keep_kube[PATH_MAX];
 	char upper_prefix[PATH_MAX];
 	char upper_db[PATH_MAX];
 	struct stat st;
@@ -2111,6 +2128,9 @@ static int test_case_insensitive_guard_in_scope(const char *tmp_root,
 	snprintf(dir, sizeof(dir), "%s/.local/rime/var", fake_home);
 	CHECK(make_file_in(dir, "rime.sqlite") == 0);
 	snprintf(keep_db, sizeof(keep_db), "%s/rime.sqlite", dir);
+	snprintf(dir, sizeof(dir), "%s/.kube", fake_home);
+	CHECK(make_file_in(dir, "credentials") == 0);
+	snprintf(keep_kube, sizeof(keep_kube), "%s/credentials", dir);
 
 	/* does the host fs alias a differently-cased leaf onto .ssh? */
 	snprintf(p1, sizeof(p1), "%s/.SSH", fake_home);
@@ -2129,6 +2149,28 @@ static int test_case_insensitive_guard_in_scope(const char *tmp_root,
 				rime_scope_name(scope), home_variants[i]);
 			ret = -1;
 			goto out;
+		}
+	}
+
+	/*
+	 * Reject all non-ASCII path bytes rather than guessing APFS case-fold
+	 * equivalences; this may exclude legitimate Unicode paths intentionally.
+	 */
+	{
+		static const char *const unicode_paths[] = {
+			"~/.\xC5\xBFsh",
+			"~/.\xE2\x84\xAAube",
+			"~/.local/r\xC4\xB1me",
+			NULL
+		};
+
+		for (i = 0; unicode_paths[i]; i++) {
+			int path_ret;
+
+			path_ret = rime_cask_validate_zap_path(
+				&paths, unicode_paths[i], resolved,
+				sizeof(resolved), err, sizeof(err));
+			CHECK(path_ret == -EPERM);
 		}
 	}
 
@@ -2243,6 +2285,7 @@ static int test_case_insensitive_guard_in_scope(const char *tmp_root,
 	CHECK(rime_fs_exists(keep_ab, &exists) == 0 && exists);
 	CHECK(rime_fs_exists(keep_kc, &exists) == 0 && exists);
 	CHECK(rime_fs_exists(keep_db, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(keep_kube, &exists) == 0 && exists);
 	CHECK(rime_fs_exists(paths.db_path, &exists) == 0 && exists);
 out:
 	(void)unsetenv("RIME_USER_ROOT");

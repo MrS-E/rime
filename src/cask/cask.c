@@ -227,6 +227,21 @@ static bool has_ctrl_chars(const char *s)
 	return bad;
 }
 
+static bool has_non_ascii_bytes(const char *s)
+{
+	bool bad = false;
+	const unsigned char *p;
+
+	for (p = (const unsigned char *)s; *p != '\0'; p++) {
+		if (*p >= 0x80) {
+			bad = true;
+			break;
+		}
+	}
+
+	return bad;
+}
+
 static int resolve_home_dir(char *dst, size_t cap)
 {
 	int ret = 0;
@@ -791,6 +806,13 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 		ret = -EINVAL;
 		goto out;
 	}
+	if (has_non_ascii_bytes(raw_path)) {
+		set_err(err, err_cap,
+			"non-ASCII bytes are disallowed in %s paths for filesystem safety: '%s'",
+			kind, raw_path);
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (strpbrk(raw_path, "*?[") != NULL) {
 		set_err(err, err_cap,
@@ -1011,6 +1033,14 @@ int rime_cask_resolve_pkgutil_path(const char *volume,
 		goto out;
 	}
 
+	if (has_non_ascii_bytes(rel_file)) {
+		set_err(err, err_cap,
+			"non-ASCII bytes are disallowed in pkgutil file path '%s' for filesystem safety",
+			rel_file);
+		ret = -EPERM;
+		goto out;
+	}
+
 	if (has_ctrl_chars(rel_file) || strpbrk(rel_file, "*?[") != NULL ||
 	    rel_file[0] == '/' || strstr(rel_file, "//") != NULL ||
 	    path_has_dot_segments(rel_file)) {
@@ -1038,6 +1068,14 @@ int rime_cask_resolve_pkgutil_path(const char *volume,
 
 	if (install_location && install_location[0] != '\0') {
 		const char *p = install_location;
+
+		if (has_non_ascii_bytes(p)) {
+			set_err(err, err_cap,
+				"non-ASCII bytes are disallowed in pkgutil install-location '%s' for filesystem safety",
+				p);
+			ret = -EPERM;
+			goto out;
+		}
 
 		if (has_ctrl_chars(p) || strpbrk(p, "*?[") != NULL ||
 		    strstr(p, "//") != NULL || path_has_dot_segments(p)) {
