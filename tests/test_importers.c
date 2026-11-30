@@ -18,6 +18,11 @@
 	} \
 } while (0)
 
+#define PLACEHOLDER_SHA \
+	"0000000000000000000000000000000000000000000000000000000000000000"
+#define PLACEHOLDER_URL \
+	"https://example.invalid/rime-import-placeholder.tar.gz"
+
 static void write_file_str(const char *path, const char *s)
 {
 	FILE *fp = fopen(path, "wb");
@@ -156,7 +161,9 @@ static void test_nix_ast_import(const char *tmp_dir)
 	CHECK(strcmp(recipe.package.name, "bat") == 0);
 	CHECK(strcmp(recipe.package.upstream_version, "0.26.1") == 0);
 	CHECK(strcmp(recipe.source.url,
-		      "https://github.com/sharkdp/bat/archive/v0.26.1.tar.gz") == 0);
+		      "https://github.com/sharkdp/bat/archive/refs/tags/v0.26.1.tar.gz") == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(strstr(toml, "fetchFromGitHub hash is a NAR hash") != NULL);
 	CHECK(recipe.u.cli.build.preset == RIME_BUILD_CARGO);
 	CHECK(recipe.u.cli.deps.build.count == 2);
 	CHECK(recipe.u.cli.deps.dynamic.count == 1);
@@ -185,187 +192,530 @@ static void test_nix_ast_import(const char *tmp_dir)
 	}
 }
 
+
+#define HELLO_SHA \
+	"8d99142afd92576f30b0cd7cb42a8dc6809998bc5d607d88761f512e26c7db20"
+
+/* Import Nix text, check it parses back strictly, return the TOML text */
+static char *import_nix_text(const char *tmp_dir, const char *name,
+			     const char *text, struct rime_recipe *recipe)
+{
+	char path[512];
+	char err[256];
+	char *toml = NULL;
+	size_t toml_len = 0;
+
+	snprintf(path, sizeof(path), "%s/%s", tmp_dir, name);
+	write_file_str(path, text);
+	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
+	CHECK(toml != NULL && strlen(toml) == toml_len);
+	CHECK(rime_recipe_load_string(toml, recipe, err, sizeof(err)) == 0);
+	return toml;
+}
+
+static char *import_nix_fixture(const char *name, struct rime_recipe *recipe)
+{
+	char path[512];
+	char err[256];
+	char *toml = NULL;
+	size_t toml_len = 0;
+
+	snprintf(path, sizeof(path), "%s/tests/fixtures/%s", RIME_SOURCE_DIR,
+		 name);
+	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
+	CHECK(toml != NULL);
+	CHECK(rime_recipe_load_string(toml, recipe, err, sizeof(err)) == 0);
+	return toml;
+}
+
+/* A [source] TODO must sit between "[source]" and "url =" */
+static int source_todo_has(const char *toml, const char *needle)
+{
+	const char *sec = strstr(toml, "[source]\n");
+	const char *url = sec ? strstr(sec, "\nurl = ") : NULL;
+	const char *hit = sec ? strstr(sec, needle) : NULL;
+
+	return sec && url && hit && hit < url;
+}
+
+static int list_has(const struct rime_str_list *list, const char *val)
+{
+	size_t i;
+	int found = 0;
+
+	for (i = 0; i < list->count; i++) {
+		if (strcmp(list->items[i], val) == 0)
+			found = 1;
+	}
+	return found;
+}
+
 static void test_nix_fixtures(const char *tmp_dir)
 {
 	char path[512];
-	char *toml = NULL;
-	size_t toml_len = 0;
 	char err[256];
+	char *toml;
+	size_t toml_len = 0;
 	struct rime_recipe recipe;
 
-	/* 1. jq-package.nix: double ${finalAttrs.version}, outputs=[], lib.optionals, passthru */
-	snprintf(path, sizeof(path), "%s/tests/fixtures/jq-package.nix",
-		 RIME_SOURCE_DIR);
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(toml != NULL);
+	/* real nixpkgs jq: fetchurl + finalAttrs + SRI flat hash */
+	toml = import_nix_fixture("jq-package.nix", &recipe);
 	CHECK(strstr(toml, "flake.nix detected") == NULL);
-	CHECK(strstr(toml, "# TODO(rime-import): conditional or dynamic dependency") != NULL);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
 	CHECK(strcmp(recipe.package.name, "jq") == 0);
-	CHECK(strcmp(recipe.package.upstream_version, "1.7.1") == 0);
+	CHECK(strcmp(recipe.package.upstream_version, "1.8.2") == 0);
 	CHECK(strcmp(recipe.source.url,
-		     "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz") == 0);
-	CHECK(recipe.u.cli.deps.dynamic.count >= 1);
-	CHECK(strcmp(recipe.u.cli.deps.dynamic.items[0], "oniguruma") == 0);
+		     "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz") == 0);
+	CHECK(strcmp(recipe.source.sha256,
+		     "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af") == 0);
+	CHECK(strcmp(recipe.package.description,
+		     "Lightweight and flexible command-line JSON processor") == 0);
+	CHECK(recipe.u.cli.build.preset == RIME_BUILD_MAKE);
+	CHECK(recipe.u.cli.deps.dynamic.count == 1);
+	CHECK(list_has(&recipe.u.cli.deps.dynamic, "oniguruma"));
+	CHECK(recipe.u.cli.deps.build.count == 1);
+	CHECK(list_has(&recipe.u.cli.deps.build, "bison"));
+	CHECK(recipe.u.cli.outputs.bins.count == 1);
+	CHECK(strcmp(recipe.u.cli.outputs.bins.items[0], "bin/jq") == 0);
+	CHECK(strstr(toml, "Nix patches list requires manual porting") != NULL);
+	CHECK(strstr(toml, "phase/hook 'postPatch'") != NULL);
+	CHECK(strstr(toml, "phase/hook 'preConfigure'") != NULL);
+	CHECK(strstr(toml, "build flags 'configureFlags'") != NULL);
+	CHECK(strstr(toml, "'lib.optionals onigurumaSupport [ oniguruma ]' imported unconditionally") != NULL);
+	CHECK(strstr(toml, "setup hook 'autoreconfHook'") != NULL);
+	CHECK(strstr(toml, "guessed outputs.bins") == NULL);
 	rime_recipe_free(&recipe);
 	free(toml);
-	toml = NULL;
 
-	/* 2. ripgrep-package.nix: buildRustPackage, ++ lib.optionals */
-	snprintf(path, sizeof(path), "%s/tests/fixtures/ripgrep-package.nix",
-		 RIME_SOURCE_DIR);
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(toml != NULL);
-	CHECK(strstr(toml, "# TODO(rime-import): conditional or dynamic dependency") != NULL);
-	CHECK(strstr(toml, "# TODO(rime-import): Nix cargoHash") != NULL);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
+	/* real nixpkgs ripgrep: fetchFromGitHub tag = finalAttrs.version */
+	toml = import_nix_fixture("ripgrep-package.nix", &recipe);
 	CHECK(strcmp(recipe.package.name, "ripgrep") == 0);
-	CHECK(recipe.u.cli.build.preset == RIME_BUILD_CARGO);
-	CHECK(recipe.u.cli.deps.build.count >= 1);
-	CHECK(strcmp(recipe.u.cli.deps.build.items[0], "installShellFiles") == 0);
-	rime_recipe_free(&recipe);
-	free(toml);
-	toml = NULL;
-
-	/* 3. bat-package.nix */
-	snprintf(path, sizeof(path), "%s/tests/fixtures/bat-package.nix",
-		 RIME_SOURCE_DIR);
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
-	CHECK(strcmp(recipe.package.name, "bat") == 0);
+	CHECK(strcmp(recipe.package.upstream_version, "16.0.0") == 0);
 	CHECK(strcmp(recipe.source.url,
-		     "https://github.com/sharkdp/bat/archive/v0.26.1.tar.gz") == 0);
+		     "https://github.com/BurntSushi/ripgrep/archive/refs/tags/16.0.0.tar.gz") == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(source_todo_has(toml, "fetchFromGitHub hash is a NAR hash"));
+	CHECK(recipe.u.cli.build.preset == RIME_BUILD_CARGO);
+	CHECK(recipe.u.cli.deps.build.count == 1);
+	CHECK(list_has(&recipe.u.cli.deps.build, "pkg-config"));
+	CHECK(recipe.u.cli.deps.dynamic.count == 2);
+	CHECK(list_has(&recipe.u.cli.deps.dynamic, "pcre2"));
+	CHECK(list_has(&recipe.u.cli.deps.dynamic, "rust-jemalloc-sys"));
+	CHECK(strcmp(recipe.u.cli.outputs.bins.items[0], "bin/rg") == 0);
+	CHECK(strstr(toml, "Nix cargoHash") != NULL);
+	CHECK(strstr(toml, "setup hook 'writableTmpDirAsHomeHook'") != NULL);
+	CHECK(strstr(toml, "setup hook 'installShellFiles'") != NULL);
+	CHECK(strstr(toml, "'lib.optional withPCRE2 pcre2' imported unconditionally") != NULL);
+	CHECK(strstr(toml, "phase/hook 'postFixup'") != NULL);
 	rime_recipe_free(&recipe);
 	free(toml);
-	toml = NULL;
 
-	/* 4. hello-flake.nix: flake detection + mirror:// TODO */
-	snprintf(path, sizeof(path), "%s/tests/fixtures/hello-flake.nix",
-		 RIME_SOURCE_DIR);
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(toml != NULL);
-	CHECK(strstr(toml, "# TODO(rime-import): flake.nix detected") != NULL);
-	CHECK(strstr(toml, "# TODO(rime-import): Nix mirror:// URL") != NULL);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
+	/* real nixpkgs bat: tag = "v${finalAttrs.version}", wrapProgram */
+	toml = import_nix_fixture("bat-package.nix", &recipe);
+	CHECK(strcmp(recipe.package.name, "bat") == 0);
+	CHECK(strcmp(recipe.package.upstream_version, "0.27.0") == 0);
+	CHECK(strcmp(recipe.source.url,
+		     "https://github.com/sharkdp/bat/archive/refs/tags/v0.27.0.tar.gz") == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(recipe.u.cli.deps.build.count == 1);
+	CHECK(list_has(&recipe.u.cli.deps.build, "pkg-config"));
+	CHECK(recipe.u.cli.deps.dynamic.count == 1);
+	CHECK(list_has(&recipe.u.cli.deps.dynamic, "oniguruma"));
+	CHECK(strstr(toml, "setup hook 'makeWrapper'") != NULL);
+	CHECK(strstr(toml, "phase/hook 'postInstall'") != NULL);
+	CHECK(strstr(toml, "phase/hook 'postFixup'") != NULL);
+	CHECK(strstr(toml, "build flags 'checkFlags'") != NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* minimal flake with mirror:// source */
+	toml = import_nix_fixture("hello-flake.nix", &recipe);
+	CHECK(strstr(toml, "flake.nix detected") != NULL);
+	CHECK(source_todo_has(toml, "Nix mirror:// URL"));
 	CHECK(strcmp(recipe.package.name, "hello") == 0);
 	CHECK(strcmp(recipe.package.upstream_version, "2.12.1") == 0);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
 	rime_recipe_free(&recipe);
 	free(toml);
-	toml = NULL;
 
-	/* 5. Truncated / syntax-error Nix must fail */
+	/* truncated Nix must fail instead of emitting a fake recipe */
 	snprintf(path, sizeof(path), "%s/broken.nix", tmp_dir);
 	write_file_str(path, "{ pname = \"broken\"; version = ");
+	toml = NULL;
 	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) != 0);
 	CHECK(toml == NULL);
 }
 
-static void test_nix_edge_cases(const char *tmp_dir)
+static void test_nix_source_shapes(const char *tmp_dir)
 {
-	char path[512];
-	char *toml = NULL;
-	size_t toml_len = 0;
-	char err[256];
 	struct rime_recipe recipe;
+	char *toml;
 
-	/* 1. Helper derivation in let must not hijack top-level derivation */
-	snprintf(path, sizeof(path), "%s/helper.nix", tmp_dir);
-	write_file_str(path,
+	/* inherit pname version from let bindings */
+	toml = import_nix_text(tmp_dir, "inherit.nix",
+		"{ stdenv, fetchurl }:\n"
+		"let\n"
+		"  pname = \"hello\";\n"
+		"  version = \"2.12.1\";\n"
+		"in\n"
+		"stdenv.mkDerivation {\n"
+		"  inherit pname version;\n"
+		"  src = fetchurl {\n"
+		"    url = \"https://ftp.gnu.org/gnu/hello/${pname}-${version}.tar.gz\";\n"
+		"    sha256 = \"" HELLO_SHA "\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.package.name, "hello") == 0);
+	CHECK(strcmp(recipe.package.upstream_version, "2.12.1") == 0);
+	CHECK(strcmp(recipe.source.url,
+		     "https://ftp.gnu.org/gnu/hello/hello-2.12.1.tar.gz") == 0);
+	CHECK(strcmp(recipe.source.sha256, HELLO_SHA) == 0);
+	CHECK(strstr(toml, "[source]\n# TODO") == NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* unknown pname/version must never leak placeholders into the URL */
+	toml = import_nix_text(tmp_dir, "noname.nix",
+		"{ stdenv, fetchurl, pname, version }:\n"
+		"stdenv.mkDerivation {\n"
+		"  inherit pname version;\n"
+		"  src = fetchurl {\n"
+		"    url = \"https://ftp.gnu.org/gnu/hello/${pname}-${version}.tar.gz\";\n"
+		"    sha256 = \"" HELLO_SHA "\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(strstr(toml, "unnamed-nix-pkg-0.0.0") == NULL);
+	CHECK(source_todo_has(toml, "unresolved Nix string interpolation"));
+	CHECK(source_todo_has(toml, "fetcher argument 'url' needs a concrete value"));
+	CHECK(strstr(toml, "set [package].name") != NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* GitLab with a custom domain uses that host */
+	toml = import_nix_text(tmp_dir, "gitlab.nix",
+		"{ stdenv, fetchFromGitLab }:\n"
+		"stdenv.mkDerivation (finalAttrs: {\n"
+		"  pname = \"gnome-foo\"; version = \"1.0\";\n"
+		"  src = fetchFromGitLab {\n"
+		"    domain = \"gitlab.gnome.org\"; owner = \"GNOME\"; repo = \"foo\";\n"
+		"    rev = finalAttrs.version; hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
+		"  };\n"
+		"})\n", &recipe);
+	CHECK(strcmp(recipe.source.url,
+		     "https://gitlab.gnome.org/GNOME/foo/-/archive/1.0/foo-1.0.tar.gz") == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(source_todo_has(toml, "fetchFromGitLab hash is a NAR hash"));
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* GitLab group: path layout not derivable -> placeholder */
+	toml = import_nix_text(tmp_dir, "gitlab-group.nix",
+		"{ stdenv, fetchFromGitLab }:\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"grp\"; version = \"1.0\";\n"
+		"  src = fetchFromGitLab {\n"
+		"    group = \"sub\"; owner = \"o\"; repo = \"r\"; rev = version;\n"
+		"    hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(source_todo_has(toml, "fetcher option 'group'"));
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* non-literal rev must not fall back to the version */
+	toml = import_nix_text(tmp_dir, "ghrev.nix",
+		"{ stdenv, fetchFromGitHub, commit }:\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"ghx\"; version = \"1.0\";\n"
+		"  src = fetchFromGitHub {\n"
+		"    owner = \"o\"; repo = \"r\"; rev = builtins.substring 0 7 commit;\n"
+		"    hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(source_todo_has(toml, "fetcher argument 'rev' needs a concrete value"));
+	CHECK(strstr(toml, "archive/1.0") == NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* non-literal tag must not fall back to the derivation version */
+	toml = import_nix_text(tmp_dir, "ghtag.nix",
+		"{ stdenv, fetchFromGitHub }:\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"ght\"; version = \"1.0\";\n"
+		"  src = fetchFromGitHub {\n"
+		"    owner = \"o\"; repo = \"r\"; tag = builtins.getEnv \"TAG\";\n"
+		"    hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(source_todo_has(toml, "fetcher argument 'tag' needs a concrete value"));
+	CHECK(strstr(toml, "archive/1.0") == NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* dynamic fetchurl URL must not be emitted as if it were usable */
+	toml = import_nix_text(tmp_dir, "url-expr.nix",
+		"{ stdenv, fetchurl }:\n"
+		"stdenv.mkDerivation {\n"
+		"  pname = \"urlx\"; version = \"1.0\";\n"
+		"  src = fetchurl {\n"
+		"    url = builtins.getEnv \"URL\";\n"
+		"    sha256 = \"" HELLO_SHA "\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(source_todo_has(toml, "fetcher argument 'url' needs a concrete value"));
+	CHECK(strstr(toml, "https://example.org") == NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* rev taken from a let binding is resolved */
+	toml = import_nix_text(tmp_dir, "ghlet.nix",
+		"{ stdenv, fetchFromGitHub }:\n"
+		"let commit = \"abc123\"; in\n"
+		"stdenv.mkDerivation {\n"
+		"  pname = \"ghl\"; version = \"1.0\";\n"
+		"  src = fetchFromGitHub {\n"
+		"    owner = \"o\"; repo = \"r\"; rev = commit;\n"
+		"    hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url,
+		     "https://github.com/o/r/archive/abc123.tar.gz") == 0);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* tree-altering fetcher options -> placeholder */
+	toml = import_nix_text(tmp_dir, "submodules.nix",
+		"{ stdenv, fetchFromGitHub }:\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"sm\"; version = \"1.0\";\n"
+		"  src = fetchFromGitHub {\n"
+		"    owner = \"o\"; repo = \"r\"; tag = \"v${version}\"; fetchSubmodules = true;\n"
+		"    hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(source_todo_has(toml, "fetcher option 'fetchSubmodules'"));
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* fetchzip keeps URL but never trusts its NAR hash */
+	toml = import_nix_text(tmp_dir, "zip.nix",
+		"{ stdenv, fetchzip }:\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"z\"; version = \"2.0\";\n"
+		"  src = fetchzip {\n"
+		"    url = \"https://example.org/z-${version}.zip\";\n"
+		"    sha256 = \"" HELLO_SHA "\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url, "https://example.org/z-2.0.zip") == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	CHECK(source_todo_has(toml, "fetchzip hash is a NAR hash"));
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* unsupported fetcher */
+	toml = import_nix_text(tmp_dir, "fetchgit.nix",
+		"{ stdenv, fetchgit }:\n"
+		"stdenv.mkDerivation {\n"
+		"  pname = \"g\"; version = \"1.0\";\n"
+		"  src = fetchgit { url = \"https://example.org/g.git\"; rev = \"abc\"; hash = \"\"; };\n"
+		"}\n", &recipe);
+	CHECK(source_todo_has(toml, "unsupported Nix fetcher 'fetchgit'"));
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* unresolved helper function in the URL */
+	toml = import_nix_text(tmp_dir, "interp.nix",
+		"{ stdenv, fetchurl, lib }:\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"i\"; version = \"1.2.3\";\n"
+		"  src = fetchurl {\n"
+		"    url = \"https://example.org/${lib.versions.majorMinor version}/i-${version}.tar.gz\";\n"
+		"    sha256 = \"" HELLO_SHA "\";\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(source_todo_has(toml, "unresolved Nix string interpolation"));
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(strcmp(recipe.source.sha256, PLACEHOLDER_SHA) == 0);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* indented strings resolve like regular strings */
+	toml = import_nix_text(tmp_dir, "indented.nix",
+		"{ stdenv, fetchurl }:\n"
+		"stdenv.mkDerivation rec {\n"
+		"  pname = \"ind\"; version = \"3.0\";\n"
+		"  src = fetchurl {\n"
+		"    url = ''https://example.org/ind-${version}.tar.gz'';\n"
+		"    sha256 = \"" HELLO_SHA "\";\n"
+		"  };\n"
+		"  installPhase = ''\n    make install\n  '';\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.source.url,
+		     "https://example.org/ind-3.0.tar.gz") == 0);
+	CHECK(strstr(toml, "phase/hook 'installPhase'") != NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+}
+
+static void test_nix_builder_shapes(const char *tmp_dir)
+{
+	struct rime_recipe recipe;
+	char *toml;
+
+	/* helper derivation in let must not win over the result */
+	toml = import_nix_text(tmp_dir, "helper.nix",
 		"{ stdenv, fetchurl }:\n"
 		"let\n"
 		"  helper = stdenv.mkDerivation {\n"
-		"    pname = \"helper\";\n"
-		"    version = \"9.9\";\n"
-		"    src = fetchurl {\n"
-		"      url = \"https://example.org/helper.tar.gz\";\n"
-		"      sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";\n"
-		"    };\n"
+		"    pname = \"helper\"; version = \"9.9\";\n"
+		"    src = fetchurl { url = \"https://example.org/helper.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
 		"  };\n"
 		"in\n"
 		"stdenv.mkDerivation {\n"
-		"  pname = \"main\";\n"
-		"  version = \"1.0.0\";\n"
-		"  src = fetchurl {\n"
-		"    url = \"https://example.org/main-1.0.0.tar.gz\";\n"
-		"    sha256 = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\";\n"
-		"  };\n"
+		"  pname = \"main\"; version = \"1.0\";\n"
+		"  src = fetchurl { url = \"https://example.org/main-1.0.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
 		"  buildInputs = [ helper ];\n"
-		"  installPhase = \"cp main $out/bin/\";\n"
-		"  configureFlags = [ \"--enable-foo\" ];\n"
-		"}\n");
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(strstr(toml, "multiple derivations in file") != NULL);
-	CHECK(strstr(toml, "Nix custom phase/hook 'installPhase'") != NULL);
-	CHECK(strstr(toml, "Nix build flags 'configureFlags'") != NULL);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
+		"}\n", &recipe);
 	CHECK(strcmp(recipe.package.name, "main") == 0);
-	CHECK(strcmp(recipe.package.upstream_version, "1.0.0") == 0);
-	CHECK(strcmp(recipe.source.url,
-		     "https://example.org/main-1.0.0.tar.gz") == 0);
+	CHECK(strcmp(recipe.source.url, "https://example.org/main-1.0.tar.gz") == 0);
+	CHECK(strstr(toml, "multiple derivations in file") != NULL);
 	rime_recipe_free(&recipe);
 	free(toml);
-	toml = NULL;
 
-	/* 2. Unsupported fetcher (fetchgit) must emit TODO under [source] and non-installable URL */
-	snprintf(path, sizeof(path), "%s/fetchgit.nix", tmp_dir);
-	write_file_str(path,
-		"{ stdenv, fetchgit }:\n"
-		"stdenv.mkDerivation {\n"
-		"  pname = \"bar\";\n"
-		"  version = \"0.1.0\";\n"
-		"  src = fetchgit {\n"
-		"    url = \"https://git.sr.ht/~x/bar\";\n"
-		"    rev = \"v0.1.0\";\n"
-		"    sha256 = \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\";\n"
-		"  };\n"
-		"}\n");
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(strstr(toml, "# TODO(rime-import): unsupported Nix fetcher 'fetchgit'") != NULL);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
-	CHECK(strstr(recipe.source.url, "example.invalid") != NULL);
+	/* callPackage is not a derivation builder */
+	toml = import_nix_text(tmp_dir, "notdrv.nix",
+		"{ callPackage, fetchurl }:\n"
+		"callPackage ./other.nix {\n"
+		"  pname = \"x\"; version = \"1.0\";\n"
+		"  src = fetchurl { url = \"https://example.org/x-1.0.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
+		"}\n", &recipe);
+	CHECK(source_todo_has(toml, "not a recognized derivation builder"));
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	CHECK(strcmp(recipe.package.name, "unnamed-nix-pkg") == 0);
 	rime_recipe_free(&recipe);
 	free(toml);
-	toml = NULL;
 
-	/* 3. Unresolved interpolation must emit TODO under [source] and non-installable URL */
-	snprintf(path, sizeof(path), "%s/interp.nix", tmp_dir);
-	write_file_str(path,
-		"{ stdenv, fetchurl, lib }:\n"
+	/* Go builder: no preset, vendorHash flagged */
+	toml = import_nix_text(tmp_dir, "gomod.nix",
+		"{ buildGoModule, fetchurl }:\n"
+		"buildGoModule rec {\n"
+		"  pname = \"gotool\"; version = \"1.0\";\n"
+		"  src = fetchurl { url = \"https://example.org/gotool-${version}.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
+		"  vendorHash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
+		"}\n", &recipe);
+	CHECK(strstr(toml, "Go builder 'buildGoModule' has no rime preset") != NULL);
+	CHECK(strstr(toml, "Nix vendorHash") != NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* Python builder flagged */
+	toml = import_nix_text(tmp_dir, "py.nix",
+		"{ python3Packages, fetchurl }:\n"
+		"python3Packages.buildPythonApplication rec {\n"
+		"  pname = \"pytool\"; version = \"1.0\";\n"
+		"  src = fetchurl { url = \"https://example.org/pytool-${version}.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
+		"  propagatedBuildInputs = [ python3Packages.requests ];\n"
+		"}\n", &recipe);
+	CHECK(strstr(toml, "Python builder 'python3Packages.buildPythonApplication'") != NULL);
+	CHECK(strstr(toml, "selector 'python3Packages.requests'") != NULL);
+	CHECK(recipe.u.cli.deps.dynamic.count == 0);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* multi-segment selectors are skipped with a TODO */
+	toml = import_nix_text(tmp_dir, "selectors.nix",
+		"{ stdenv, fetchurl, darwin, zlib, pkgs }:\n"
 		"stdenv.mkDerivation rec {\n"
-		"  pname = \"qux\";\n"
-		"  version = \"2.4.1\";\n"
-		"  src = fetchurl {\n"
-		"    url = \"https://x.org/qux-${lib.versions.majorMinor version}/qux-${version}.tar.xz\";\n"
-		"    sha256 = \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\";\n"
-		"  };\n"
-		"}\n");
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(strstr(toml, "# TODO(rime-import): unresolved Nix string interpolation") != NULL);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
-	CHECK(strstr(recipe.source.url, "example.invalid") != NULL);
+		"  pname = \"sel\"; version = \"1.0\";\n"
+		"  src = fetchurl { url = \"https://example.org/sel-${version}.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
+		"  buildInputs = [ darwin.apple_sdk.frameworks.Security stdenv.cc.cc.lib zlib pkgs.openssl ];\n"
+		"  meta.mainProgram = \"sel\";\n"
+		"}\n", &recipe);
+	CHECK(strstr(toml, "selector 'darwin.apple_sdk.frameworks.Security'") != NULL);
+	CHECK(strstr(toml, "selector 'stdenv.cc.cc.lib'") != NULL);
+	CHECK(recipe.u.cli.deps.dynamic.count == 2);
+	CHECK(list_has(&recipe.u.cli.deps.dynamic, "zlib"));
+	CHECK(list_has(&recipe.u.cli.deps.dynamic, "openssl"));
+	CHECK(!list_has(&recipe.u.cli.deps.dynamic, "Security"));
+	CHECK(!list_has(&recipe.u.cli.deps.dynamic, "lib"));
 	rime_recipe_free(&recipe);
 	free(toml);
-	toml = NULL;
+}
 
-	/* 4. Indented string expression ''...'' */
-	snprintf(path, sizeof(path), "%s/indented.nix", tmp_dir);
-	write_file_str(path,
-		"{ stdenv, fetchurl }:\n"
-		"stdenv.mkDerivation rec {\n"
-		"  pname = \"ind\";\n"
-		"  version = \"3.0\";\n"
-		"  src = fetchurl {\n"
-		"    url = ''https://example.org/ind-${version}.tar.gz'';\n"
-		"    sha256 = \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\";\n"
+static void test_nix_flake_shapes(const char *tmp_dir)
+{
+	struct rime_recipe recipe;
+	char *toml;
+
+	/* devShell listed before packages must not be selected */
+	toml = import_nix_text(tmp_dir, "devshell-flake.nix",
+		"{\n"
+		"  inputs.nixpkgs.url = \"github:NixOS/nixpkgs\";\n"
+		"  outputs = { self, nixpkgs }: let pkgs = nixpkgs.legacyPackages.aarch64-darwin; in {\n"
+		"    devShells.aarch64-darwin.default = pkgs.mkShell { buildInputs = [ pkgs.go ]; };\n"
+		"    packages.aarch64-darwin.default = pkgs.stdenv.mkDerivation {\n"
+		"      pname = \"real\"; version = \"1.0\";\n"
+		"      src = pkgs.fetchurl { url = \"https://example.org/real-1.0.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
+		"    };\n"
 		"  };\n"
-		"}\n");
-	CHECK(rime_import_nix(path, &toml, &toml_len, err, sizeof(err)) == 0);
-	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
-	CHECK(strcmp(recipe.source.url,
-		     "https://example.org/ind-3.0.tar.gz") == 0);
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.package.name, "real") == 0);
+	CHECK(strcmp(recipe.source.url, "https://example.org/real-1.0.tar.gz") == 0);
+	CHECK(recipe.u.cli.deps.dynamic.count == 0);
+	CHECK(strstr(toml, "devShells") == NULL);
+	CHECK(strstr(toml, "flake.nix detected") != NULL);
 	rime_recipe_free(&recipe);
 	free(toml);
-	toml = NULL;
+
+	/* several packages: prefer aarch64-darwin, then default */
+	toml = import_nix_text(tmp_dir, "multi-flake.nix",
+		"{\n"
+		"  inputs = { nixpkgs.url = \"github:NixOS/nixpkgs\"; };\n"
+		"  outputs = { self, nixpkgs }: {\n"
+		"    packages.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.stdenv.mkDerivation {\n"
+		"      pname = \"linux\"; version = \"1.0\";\n"
+		"      src = nixpkgs.fetchurl { url = \"https://example.org/linux.tar.gz\"; sha256 = \"" HELLO_SHA "\"; };\n"
+		"    };\n"
+		"    packages.aarch64-darwin = {\n"
+		"      extra = nixpkgs.stdenv.mkDerivation { pname = \"extra\"; version = \"1.0\";\n"
+		"        src = nixpkgs.fetchurl { url = \"https://example.org/extra.tar.gz\"; sha256 = \"" HELLO_SHA "\"; }; };\n"
+		"      default = nixpkgs.stdenv.mkDerivation { pname = \"mac\"; version = \"2.0\";\n"
+		"        src = nixpkgs.fetchurl { url = \"https://example.org/mac-2.0.tar.gz\"; sha256 = \"" HELLO_SHA "\"; }; };\n"
+		"    };\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strcmp(recipe.package.name, "mac") == 0);
+	CHECK(strcmp(recipe.source.url, "https://example.org/mac-2.0.tar.gz") == 0);
+	CHECK(strstr(toml, "multiple package outputs; imported 'packages.aarch64-darwin.default'") != NULL);
+	rime_recipe_free(&recipe);
+	free(toml);
+
+	/* computed packages output cannot be traversed */
+	toml = import_nix_text(tmp_dir, "forall-flake.nix",
+		"{\n"
+		"  inputs.nixpkgs.url = \"github:NixOS/nixpkgs\";\n"
+		"  outputs = { self, nixpkgs }: {\n"
+		"    packages = nixpkgs.lib.genAttrs [ \"aarch64-darwin\" ] (system: {\n"
+		"      default = nixpkgs.legacyPackages.${system}.hello;\n"
+		"    });\n"
+		"  };\n"
+		"}\n", &recipe);
+	CHECK(strstr(toml, "flake output 'packages' is computed") != NULL);
+	CHECK(source_todo_has(toml, "could not locate a top-level derivation call"));
+	CHECK(strcmp(recipe.source.url, PLACEHOLDER_URL) == 0);
+	rime_recipe_free(&recipe);
+	free(toml);
 }
 
 int main(void)
@@ -378,7 +728,9 @@ int main(void)
 	test_brew_formula_import(tmp_dir);
 	test_nix_ast_import(tmp_dir);
 	test_nix_fixtures(tmp_dir);
-	test_nix_edge_cases(tmp_dir);
+	test_nix_source_shapes(tmp_dir);
+	test_nix_builder_shapes(tmp_dir);
+	test_nix_flake_shapes(tmp_dir);
 	rime_fs_rm_rf(tmp_dir);
 	return 0;
 }
