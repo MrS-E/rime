@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond) do { \
 	if (!(cond)) { \
@@ -210,17 +211,162 @@ static int test_docker_desktop_targets(void)
 	CHECK(import_cask_fixture("docker-desktop-cask.json", &toml,
 				  &toml_len, err, sizeof(err)) == 0);
 	CHECK(toml != NULL && toml_len == strlen(toml));
-	CHECK(count_occurrences(toml, "is an alias the recipe format cannot express") == 1);
-	CHECK(strstr(toml, "'/usr/local/cli-plugins/docker-compose' for") != NULL);
+	CHECK(count_occurrences(toml, "is an alias the recipe format cannot express") == 2);
+	CHECK(strstr(toml, "'/usr/local/bin/kubectl.docker' for") != NULL);
+	CHECK(strstr(toml, "cli-plugins/docker-compose") != NULL);
 	CHECK(strstr(toml, "docker-credential-desktop' for") == NULL);
+	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
+	recipe_loaded = true;
+	CHECK(strcmp(recipe.u.cask.artifact, "Docker.app") == 0);
+	CHECK(recipe.u.cask.binaries.count == 3);
+	CHECK(strcmp(recipe.u.cask.binaries.items[0],
+		     "Contents/Resources/bin/docker-credential-desktop") == 0);
+	CHECK(strcmp(recipe.u.cask.binaries.items[1],
+		     "Contents/Resources/bin/docker-credential-osxkeychain") == 0);
+	CHECK(strcmp(recipe.u.cask.binaries.items[2],
+		     "Contents/Resources/bin/docker") == 0);
+	CHECK(recipe.u.cask.delete_paths.count > 0);
+
+out:
+	if (recipe_loaded)
+		rime_recipe_free(&recipe);
+	free(toml);
+	return ret;
+}
+
+static int test_alacritty_terminfo_skip(void)
+{
+	int ret = 0;
+	char err[256] = { 0 };
+	char *toml = NULL;
+	size_t toml_len = 0;
+	struct rime_recipe recipe;
+	bool recipe_loaded = false;
+
+	CHECK(import_cask_fixture("alacritty-cask.json", &toml,
+				  &toml_len, err, sizeof(err)) == 0);
+	CHECK(toml != NULL && toml_len == strlen(toml));
+	CHECK(strstr(toml, ".terminfo") != NULL);
+	CHECK(strstr(toml, "is an alias the recipe format cannot express") != NULL);
+	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
+	recipe_loaded = true;
+	CHECK(recipe.u.cask.install_type == RIME_CASK_APP);
+	CHECK(strcmp(recipe.u.cask.artifact, "Alacritty.app") == 0);
+	CHECK(recipe.u.cask.binaries.count == 1);
+	CHECK(strcmp(recipe.u.cask.binaries.items[0],
+		     "Contents/MacOS/alacritty") == 0);
+
+out:
+	if (recipe_loaded)
+		rime_recipe_free(&recipe);
+	free(toml);
+	return ret;
+}
+
+static int test_zed_alias_skip(void)
+{
+	int ret = 0;
+	char err[256] = { 0 };
+	char *toml = NULL;
+	size_t toml_len = 0;
+	struct rime_recipe recipe;
+	bool recipe_loaded = false;
+
+	CHECK(import_cask_fixture("zed-cask.json", &toml,
+				  &toml_len, err, sizeof(err)) == 0);
+	CHECK(toml != NULL && toml_len == strlen(toml));
+	CHECK(strstr(toml, "'$HOMEBREW_PREFIX/bin/zed' for") != NULL);
+	CHECK(strstr(toml, "is an alias the recipe format cannot express") != NULL);
+	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
+	recipe_loaded = true;
+	CHECK(recipe.u.cask.install_type == RIME_CASK_APP);
+	CHECK(strcmp(recipe.u.cask.artifact, "Zed.app") == 0);
+	CHECK(recipe.u.cask.binaries.count == 0);
+
+out:
+	if (recipe_loaded)
+		rime_recipe_free(&recipe);
+	free(toml);
+	return ret;
+}
+
+static int test_wireshark_app_preference(void)
+{
+	int ret = 0;
+	char err[256] = { 0 };
+	char *toml = NULL;
+	size_t toml_len = 0;
+	struct rime_recipe recipe;
+	bool recipe_loaded = false;
+
+	CHECK(import_cask_fixture("wireshark-cask.json", &toml,
+				  &toml_len, err, sizeof(err)) == 0);
+	CHECK(toml != NULL && toml_len == strlen(toml));
+	CHECK(strstr(toml, "ignored secondary pkg artifact 'Install ChmodBPF.pkg'") != NULL);
+	CHECK(strstr(toml, "ignored secondary pkg artifact 'Add Wireshark to the system path.pkg'") != NULL);
+	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
+	recipe_loaded = true;
+	CHECK(recipe.u.cask.install_type == RIME_CASK_APP);
+	CHECK(strcmp(recipe.u.cask.artifact, "Wireshark.app") == 0);
+
+out:
+	if (recipe_loaded)
+		rime_recipe_free(&recipe);
+	free(toml);
+	return ret;
+}
+
+static int test_binary_basename_collision(void)
+{
+	int ret = 0;
+	char tmpl[] = "/tmp/rime_coll_XXXXXX.json";
+	int fd = -1;
+	FILE *fp = NULL;
+	char err[256] = { 0 };
+	char *toml = NULL;
+	size_t toml_len = 0;
+	struct rime_recipe recipe;
+	bool recipe_loaded = false;
+	const char *json =
+		"{\n"
+		"  \"token\": \"colltest\",\n"
+		"  \"version\": \"1.0.0\",\n"
+		"  \"url\": \"https://example.invalid/coll.dmg\",\n"
+		"  \"sha256\": \"no_check\",\n"
+		"  \"artifacts\": [\n"
+		"    { \"app\": [\"Coll.app\"] },\n"
+		"    { \"binary\": [\"$APPDIR/Coll.app/Contents/MacOS/tool\"] },\n"
+		"    { \"binary\": [\"$APPDIR/Coll.app/Contents/Resources/tool\"] },\n"
+		"    { \"binary\": [\"$APPDIR/Coll.app/Contents/Helpers/tool\", { \"target\": \"/opt/homebrew/bin/tool\" }] }\n"
+		"  ]\n"
+		"}\n";
+
+	fd = mkstemps(tmpl, 5);
+	CHECK(fd >= 0);
+	fp = fdopen(fd, "w");
+	CHECK(fp != NULL);
+	fd = -1;
+	CHECK(fputs(json, fp) >= 0);
+	CHECK(fclose(fp) == 0);
+	fp = NULL;
+
+	CHECK(rime_import_brew_cask(tmpl, &toml, &toml_len,
+				    err, sizeof(err)) == 0);
+	CHECK(toml != NULL && toml_len == strlen(toml));
+	CHECK(strstr(toml, "skipped binary 'Contents/Resources/tool' colliding on basename 'tool'") != NULL);
+	CHECK(strstr(toml, "skipped binary 'Contents/Helpers/tool' colliding on basename 'tool'") != NULL);
 	CHECK(rime_recipe_load_string(toml, &recipe, err, sizeof(err)) == 0);
 	recipe_loaded = true;
 	CHECK(recipe.u.cask.binaries.count == 1);
 	CHECK(strcmp(recipe.u.cask.binaries.items[0],
-		     "Contents/Resources/bin/docker") == 0);
-	CHECK(recipe.u.cask.delete_paths.count == 0);
+		     "Contents/MacOS/tool") == 0);
 
 out:
+	if (fp)
+		fclose(fp);
+	if (fd >= 0)
+		close(fd);
+	unlink(tmpl);
 	if (recipe_loaded)
 		rime_recipe_free(&recipe);
 	free(toml);
@@ -488,6 +634,14 @@ int main(void)
 	if (test_wezterm_nested_artifact() != 0)
 		ret = 1;
 	if (test_docker_desktop_targets() != 0)
+		ret = 1;
+	if (test_alacritty_terminfo_skip() != 0)
+		ret = 1;
+	if (test_zed_alias_skip() != 0)
+		ret = 1;
+	if (test_wireshark_app_preference() != 0)
+		ret = 1;
+	if (test_binary_basename_collision() != 0)
 		ret = 1;
 	if (test_pkg_binary_todo() != 0)
 		ret = 1;

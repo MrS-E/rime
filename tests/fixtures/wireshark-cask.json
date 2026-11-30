@@ -1,11 +1,307 @@
 {
-  "token": "wireshark",
-  "version": "4.4.0",
-  "url": "https://example.invalid/wireshark.dmg",
-  "sha256": "789",
+  "token": "wireshark-app",
+  "version": "4.6.10",
+  "url": "https://www.wireshark.org/download/osx/all-versions/Wireshark%204.6.10.dmg",
+  "sha256": "1fa2b3cca5da747eedb83cb023f46b876edbf54dcc234b7d2a80863f417f036b",
+  "auto_updates": true,
   "artifacts": [
-    { "pkg": ["Install ChmodBPF.pkg"] },
-    { "pkg": ["Add Wireshark to the system path.pkg"] },
-    { "app": ["Wireshark.app"] }
+    {
+      "uninstall": [
+        {
+          "early_script": {
+            "executable": "/usr/sbin/installer",
+            "args": [
+              "-pkg",
+              "$HOMEBREW_PREFIX/Caskroom/wireshark-app/4.6.10/Remove Wireshark from the system path.pkg",
+              "-target",
+              "/"
+            ],
+            "sudo": true,
+            "must_succeed": false
+          },
+          "launchctl": "org.wireshark.ChmodBPF",
+          "pkgutil": "org.wireshark.*"
+        }
+      ]
+    },
+    {
+      "pkg": [
+        "Install ChmodBPF.pkg"
+      ]
+    },
+    {
+      "pkg": [
+        "Add Wireshark to the system path.pkg"
+      ]
+    },
+    {
+      "app": [
+        "Wireshark.app"
+      ],
+      "target": "/Applications/Wireshark.app"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/dumpcap"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/dumpcap"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/editcap"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/editcap"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/extcap/androiddump"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/androiddump"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/extcap/ciscodump"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/ciscodump"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/extcap/randpktdump"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/randpktdump"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/extcap/sshdump"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/sshdump"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/extcap/udpdump"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/udpdump"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/extcap/wifidump"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/wifidump"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/idl2wrs"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/idl2wrs"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/mergecap"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/mergecap"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/mmdbresolve"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/mmdbresolve"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/randpkt"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/randpkt"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/rawshark"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/rawshark"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/reordercap"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/reordercap"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/sharkd"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/sharkd"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/capinfos"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/capinfos"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/text2pcap"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/text2pcap"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/tshark"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/tshark"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/dftest"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/dftest"
+    },
+    {
+      "binary": [
+        "$APPDIR/Wireshark.app/Contents/MacOS/captype"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/captype"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/reordercap.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/reordercap.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/androiddump.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/androiddump.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/capinfos.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/capinfos.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/captype.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/captype.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/ciscodump.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/ciscodump.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/dumpcap.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/dumpcap.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/editcap.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/editcap.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/etwdump.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/etwdump.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/mergecap.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/mergecap.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/mmdbresolve.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/mmdbresolve.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/randpkt.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/randpkt.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/randpktdump.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/randpktdump.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/rawshark.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/rawshark.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/sshdump.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/sshdump.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/text2pcap.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/text2pcap.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/tshark.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/tshark.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/udpdump.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/udpdump.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/wifidump.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/wifidump.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man1/wireshark.1"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/wireshark.1"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man4/extcap.4"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man4/extcap.4"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Wireshark.app/Contents/Resources/share/man/man4/wireshark-filter.4"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man4/wireshark-filter.4"
+    },
+    {
+      "zap": [
+        {
+          "trash": [
+            "/Library/Application Support/Wireshark",
+            "~/.config/wireshark",
+            "~/Library/Caches/org.wireshark.Wireshark",
+            "~/Library/Cookies/org.wireshark.Wireshark.binarycookies",
+            "~/Library/HTTPStorages/org.wireshark.Wireshark",
+            "~/Library/HTTPStorages/org.wireshark.Wireshark.binarycookies",
+            "~/Library/Preferences/org.wireshark.Wireshark.plist",
+            "~/Library/Saved Application State/org.wireshark.Wireshark.savedState",
+            "~/Library/WebKit/org.wireshark.Wireshark"
+          ]
+        }
+      ]
+    }
   ]
 }

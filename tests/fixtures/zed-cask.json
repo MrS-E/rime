@@ -1,10 +1,64 @@
 {
   "token": "zed",
-  "version": "0.158.0",
-  "url": "https://example.invalid/zed.dmg",
-  "sha256": "456",
+  "version": "1.30.2",
+  "url": "https://github.com/zed-industries/zed/releases/download/v1.30.2/Zed-aarch64.dmg",
+  "sha256": "36ab60379627730fc3ac6ab79bc57dba7a1cf6d6df8117b8e22190d9b639fff5",
+  "auto_updates": true,
   "artifacts": [
-    { "app": ["Zed.app"] },
-    { "binary": ["$APPDIR/Zed.app/Contents/MacOS/cli", { "target": "zed" }] }
+    {
+      "uninstall": [
+        {
+          "quit": "dev.zed.Zed"
+        }
+      ]
+    },
+    {
+      "app": [
+        "Zed.app"
+      ],
+      "target": "/Applications/Zed.app"
+    },
+    {
+      "binary": [
+        "$APPDIR/Zed.app/Contents/MacOS/cli",
+        {
+          "target": "zed"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/zed"
+    },
+    {
+      "generate_completions_from_executable": [
+        "$HOMEBREW_PREFIX/bin/zed",
+        "--completions",
+        {
+          "base_name": null,
+          "shell_parameter_format": null,
+          "shells": [
+            "bash",
+            "zsh",
+            "fish",
+            "pwsh"
+          ]
+        }
+      ]
+    },
+    {
+      "zap": [
+        {
+          "trash": [
+            "~/.config/zed",
+            "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/dev.zed.zed.sfl*",
+            "~/Library/Application Support/Zed",
+            "~/Library/Caches/dev.zed.Zed",
+            "~/Library/Caches/Zed",
+            "~/Library/HTTPStorages/dev.zed.Zed",
+            "~/Library/Logs/Zed",
+            "~/Library/Preferences/dev.zed.Zed.plist",
+            "~/Library/Saved Application State/dev.zed.Zed.savedState"
+          ]
+        }
+      ]
+    }
   ]
 }

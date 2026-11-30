@@ -299,6 +299,27 @@ out:
 	return ret;
 }
 
+static int format_secondary_artifact_todo(const char *kind, const char *name,
+					  char **todos, size_t *todo_len,
+					  size_t *todo_cap)
+{
+	int ret = 0;
+	char line[TODO_LINE_CAP];
+	int n;
+
+	n = snprintf(line, sizeof(line),
+		     "# TODO(rime-import): ignored secondary %s artifact '%s'",
+		     kind, name ? name : "<unknown>");
+	if (n < 0 || (size_t)n >= sizeof(line)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	ret = append_todo(todos, todo_len, todo_cap, line);
+out:
+	return ret;
+}
+
 static int parse_artifacts(yyjson_val *artifacts, struct rime_recipe *recipe,
 			   bool *found_artifact,
 			   struct rime_str_list *raw_binaries,
@@ -309,54 +330,90 @@ static int parse_artifacts(yyjson_val *artifacts, struct rime_recipe *recipe,
 	size_t idx;
 	size_t max;
 	yyjson_val *entry;
+	yyjson_val *selected_entry = NULL;
+	bool selected_is_app = false;
 
 	if (!artifacts || !yyjson_is_arr(artifacts))
 		goto out;
 
+	/* First pass: prefer the first app artifact, fall back to first pkg. */
 	yyjson_arr_foreach(artifacts, idx, max, entry) {
 		yyjson_val *v;
-		bool is_app = false;
-		bool is_pkg = false;
 
 		if (!yyjson_is_obj(entry))
 			continue;
 
 		v = yyjson_obj_get(entry, "app");
-		if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0)
+		if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0 &&
+		    yyjson_is_str(yyjson_arr_get_first(v))) {
+			selected_entry = entry;
+			selected_is_app = true;
+			break;
+		}
+
+		if (!selected_entry) {
+			v = yyjson_obj_get(entry, "pkg");
+			if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0 &&
+			    yyjson_is_str(yyjson_arr_get_first(v))) {
+				selected_entry = entry;
+				selected_is_app = false;
+			}
+		}
+	}
+
+	yyjson_arr_foreach(artifacts, idx, max, entry) {
+		yyjson_val *v;
+		yyjson_val *v_app;
+		yyjson_val *v_pkg;
+		yyjson_val *v_suite;
+		bool is_app = false;
+		bool is_pkg = false;
+		bool is_suite = false;
+
+		if (!yyjson_is_obj(entry))
+			continue;
+
+		v_app = yyjson_obj_get(entry, "app");
+		if (v_app && yyjson_is_arr(v_app) && yyjson_arr_size(v_app) > 0)
 			is_app = true;
 
-		v = yyjson_obj_get(entry, "pkg");
-		if (v && yyjson_is_arr(v) && yyjson_arr_size(v) > 0)
+		v_pkg = yyjson_obj_get(entry, "pkg");
+		if (v_pkg && yyjson_is_arr(v_pkg) && yyjson_arr_size(v_pkg) > 0)
 			is_pkg = true;
 
-		if (is_app || is_pkg) {
-			if (!*found_artifact) {
-				yyjson_val *v_app = yyjson_obj_get(entry, "app");
-				yyjson_val *v_pkg = yyjson_obj_get(entry, "pkg");
-				yyjson_val *first = NULL;
+		v_suite = yyjson_obj_get(entry, "suite");
+		if (v_suite && yyjson_is_arr(v_suite) && yyjson_arr_size(v_suite) > 0)
+			is_suite = true;
 
-				if (is_app) {
-					recipe->u.cask.install_type = RIME_CASK_APP;
-					first = yyjson_arr_get_first(v_app);
-				} else {
-					recipe->u.cask.install_type = RIME_CASK_PKG;
-					first = yyjson_arr_get_first(v_pkg);
-				}
+		if (is_app || is_pkg || is_suite) {
+			if (entry == selected_entry && !*found_artifact) {
+				yyjson_val *first = selected_is_app ?
+					yyjson_arr_get_first(v_app) :
+					yyjson_arr_get_first(v_pkg);
+				char *artifact = strdup(yyjson_get_str(first));
 
-				if (yyjson_is_str(first)) {
-					char *artifact = strdup(yyjson_get_str(first));
-					if (!artifact) {
-						ret = -ENOMEM;
-						goto out;
-					}
-					free(recipe->u.cask.artifact);
-					recipe->u.cask.artifact = artifact;
-					*found_artifact = true;
+				if (!artifact) {
+					ret = -ENOMEM;
+					goto out;
 				}
+				recipe->u.cask.install_type = selected_is_app ?
+					RIME_CASK_APP : RIME_CASK_PKG;
+				free(recipe->u.cask.artifact);
+				recipe->u.cask.artifact = artifact;
+				*found_artifact = true;
 			} else {
-				ret = append_todo(todos, todo_len, todo_cap,
-					"# TODO(rime-import): ignored secondary artifact");
-				if (ret != 0) goto out;
+				const char *kind = is_app ? "app" :
+						   (is_pkg ? "pkg" : "suite");
+				yyjson_val *arr = is_app ? v_app :
+						  (is_pkg ? v_pkg : v_suite);
+				yyjson_val *first = yyjson_arr_get_first(arr);
+				const char *name = yyjson_is_str(first) ?
+					yyjson_get_str(first) : "<unknown>";
+
+				ret = format_secondary_artifact_todo(
+					kind, name, todos, todo_len, todo_cap);
+				if (ret != 0)
+					goto out;
 			}
 		}
 
@@ -487,14 +544,22 @@ out:
 static bool is_bin_like(const char *target)
 {
 	const char *base = path_base(target);
+	bool ok = false;
 
-	if (strcmp(base, target) == 0)
-		return true;
+	if (strcmp(base, target) == 0) {
+		ok = true;
+	} else if (strncmp(target, "$HOMEBREW_PREFIX/bin/", 21) == 0 &&
+		   strchr(target + 21, '/') == NULL) {
+		ok = true;
+	} else if (strncmp(target, "/usr/local/bin/", 15) == 0 &&
+		   strchr(target + 15, '/') == NULL) {
+		ok = true;
+	} else if (strncmp(target, "/opt/homebrew/bin/", 18) == 0 &&
+		   strchr(target + 18, '/') == NULL) {
+		ok = true;
+	}
 
-	if (strstr(target, "/bin/") != NULL)
-		return true;
-
-	return false;
+	return ok;
 }
 
 static int normalize_cask_binaries(struct rime_recipe *recipe,
@@ -555,31 +620,43 @@ static int normalize_cask_binaries(struct rime_recipe *recipe,
 		}
 
 		if (*target != '\0') {
-			if (!is_bin_like(target) || strcmp(path_base(target), path_base(relative)) != 0) {
+			if (!is_bin_like(target) ||
+			    strcmp(path_base(target), path_base(relative)) != 0) {
 				ret = append_alias_todo(alias_seen, target, raw,
-						todos, todo_len, todo_cap);
+							todos, todo_len, todo_cap);
 				if (ret != 0)
 					goto out;
 				continue;
 			}
-			if (str_list_has(&added_targets, path_base(target))) {
-				char line[TODO_LINE_CAP];
-				snprintf(line, sizeof(line),
-					 "# TODO(rime-import): duplicate binary target '%s'", path_base(target));
-				ret = append_todo(todos, todo_len, todo_cap, line);
-				if (ret != 0) goto out;
-				continue;
-			}
-			ret = rime_str_list_push(&added_targets, path_base(target));
-			if (ret != 0) goto out;
 		}
 
-		if (!str_list_has(&recipe->u.cask.binaries, relative)) {
-			ret = rime_str_list_push(&recipe->u.cask.binaries,
-						 relative);
+		if (str_list_has(&recipe->u.cask.binaries, relative))
+			continue;
+
+		if (str_list_has(&added_targets, path_base(relative))) {
+			char line[TODO_LINE_CAP];
+			int n;
+
+			n = snprintf(line, sizeof(line),
+				     "# TODO(rime-import): skipped binary '%s' colliding on basename '%s'",
+				     relative, path_base(relative));
+			if (n < 0 || (size_t)n >= sizeof(line)) {
+				ret = -ENAMETOOLONG;
+				goto out;
+			}
+			ret = append_todo(todos, todo_len, todo_cap, line);
 			if (ret != 0)
 				goto out;
+			continue;
 		}
+
+		ret = rime_str_list_push(&added_targets, path_base(relative));
+		if (ret != 0)
+			goto out;
+
+		ret = rime_str_list_push(&recipe->u.cask.binaries, relative);
+		if (ret != 0)
+			goto out;
 	}
 out:
 	rime_str_list_free(&added_targets);
@@ -760,6 +837,13 @@ int rime_import_brew_cask(const char *token_or_path,
 		goto out_doc;
 	}
 	if (recipe.u.cask.install_type == RIME_CASK_APP) {
+		if (recipe.u.cask.pkgutil_ids.count > 0) {
+			rime_str_list_free(&recipe.u.cask.pkgutil_ids);
+			ret = append_todo(&todos, &todo_len, &todo_cap,
+				"# TODO(rime-import): ignored pkgutil_ids for app cask");
+			if (ret != 0)
+				goto out_doc;
+		}
 		ret = normalize_cask_binaries(&recipe, &raw_binaries,
 					      &binary_targets, &alias_seen,
 					      &todos, &todo_len, &todo_cap);

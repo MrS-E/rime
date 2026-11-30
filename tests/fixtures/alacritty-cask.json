@@ -1,11 +1,91 @@
 {
   "token": "alacritty",
-  "version": "0.13.2",
-  "url": "https://example.invalid/alacritty.dmg",
-  "sha256": "123",
+  "version": "0.17.0",
+  "url": "https://github.com/alacritty/alacritty/releases/download/v0.17.0/Alacritty-v0.17.0.dmg",
+  "sha256": "ad8d7de35fb38e43184776cac6dfee05ca325caa0b6639a06a55e54e4b026620",
+  "auto_updates": null,
   "artifacts": [
-    { "app": ["Alacritty.app"] },
-    { "binary": ["$APPDIR/Alacritty.app/Contents/MacOS/alacritty", { "target": "/usr/local/bin/alacritty" }] },
-    { "binary": ["$APPDIR/Alacritty.app/Contents/Resources/61/alacritty", { "target": "/Users/user/.terminfo/61/alacritty" }] }
+    {
+      "app": [
+        "Alacritty.app"
+      ],
+      "target": "/Applications/Alacritty.app"
+    },
+    {
+      "binary": [
+        "$APPDIR/Alacritty.app/Contents/MacOS/alacritty"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/alacritty"
+    },
+    {
+      "binary": [
+        "$APPDIR/Alacritty.app/Contents/Resources/61/alacritty",
+        {
+          "target": "~/.terminfo/61/alacritty"
+        }
+      ],
+      "target": "/$HOME/.terminfo/61/alacritty"
+    },
+    {
+      "binary": [
+        "$APPDIR/Alacritty.app/Contents/Resources/61/alacritty-direct",
+        {
+          "target": "~/.terminfo/61/alacritty-direct"
+        }
+      ],
+      "target": "/$HOME/.terminfo/61/alacritty-direct"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Alacritty.app/Contents/Resources/alacritty-msg.1.gz"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/alacritty-msg.1.gz"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Alacritty.app/Contents/Resources/alacritty.1.gz"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man1/alacritty.1.gz"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Alacritty.app/Contents/Resources/alacritty.5.gz"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man5/alacritty.5.gz"
+    },
+    {
+      "manpage": [
+        "$APPDIR/Alacritty.app/Contents/Resources/alacritty-bindings.5.gz"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/man/man5/alacritty-bindings.5.gz"
+    },
+    {
+      "bash_completion": [
+        "$APPDIR/Alacritty.app/Contents/Resources/completions/alacritty.bash"
+      ],
+      "target": "$HOMEBREW_PREFIX/etc/bash_completion.d/alacritty"
+    },
+    {
+      "zsh_completion": [
+        "$APPDIR/Alacritty.app/Contents/Resources/completions/_alacritty"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/zsh/site-functions/_alacritty"
+    },
+    {
+      "fish_completion": [
+        "$APPDIR/Alacritty.app/Contents/Resources/completions/alacritty.fish"
+      ],
+      "target": "$HOMEBREW_PREFIX/share/fish/vendor_completions.d/alacritty.fish"
+    },
+    {
+      "zap": [
+        {
+          "trash": [
+            "~/Library/Preferences/org.alacritty.plist",
+            "~/Library/Saved Application State/org.alacritty.savedState"
+          ]
+        }
+      ]
+    }
   ]
 }
