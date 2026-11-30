@@ -87,6 +87,61 @@ static char *node_text(TSNode node, const char *src)
 	return out;
 }
 
+static char *interpolate_nix_vars(const char *raw, const char *pname,
+				    const char *version)
+{
+	const char *pats[4] = {
+		"${version}", "${finalAttrs.version}",
+		"${pname}", "${finalAttrs.pname}"
+	};
+	const char *vals[4];
+	char *cur = NULL;
+	int pass;
+
+	if (!raw)
+		return NULL;
+	cur = strdup(raw);
+	if (!cur)
+		return NULL;
+
+	vals[0] = version;
+	vals[1] = version;
+	vals[2] = pname;
+	vals[3] = pname;
+
+	for (pass = 0; pass < 4; pass++) {
+		const char *pat = pats[pass];
+		const char *val = vals[pass];
+		size_t pat_len;
+		size_t val_len;
+		char *pos;
+
+		if (!val || !*val)
+			continue;
+		pat_len = strlen(pat);
+		val_len = strlen(val);
+
+		while ((pos = strstr(cur, pat)) != NULL) {
+			size_t prefix_len = (size_t)(pos - cur);
+			size_t suffix_len = strlen(pos + pat_len);
+			char *nb = malloc(prefix_len + val_len + suffix_len + 1);
+
+			if (!nb) {
+				free(cur);
+				return NULL;
+			}
+			memcpy(nb, cur, prefix_len);
+			memcpy(nb + prefix_len, val, val_len);
+			memcpy(nb + prefix_len + val_len,
+			       pos + pat_len, suffix_len + 1);
+			free(cur);
+			cur = nb;
+		}
+	}
+
+	return cur;
+}
+
 static char *extract_string_literal(TSNode node, const char *src,
 				    const char *version_hint)
 {
@@ -109,28 +164,9 @@ static char *extract_string_literal(TSNode node, const char *src,
 	}
 
 	if (version_hint && *version_hint) {
-		const char *p1 = strstr(raw, "${version}");
-		const char *p2 = strstr(raw, "${finalAttrs.version}");
-		const char *pat = p1 ? "${version}" :
-				  (p2 ? "${finalAttrs.version}" : NULL);
-		const char *pos = p1 ? p1 : p2;
-
-		if (pat && pos) {
-			size_t prefix_len = (size_t)(pos - raw);
-			size_t pat_len = strlen(pat);
-			size_t v_len = strlen(version_hint);
-			size_t suffix_len = strlen(pos + pat_len);
-
-			res = malloc(prefix_len + v_len + suffix_len + 1);
-			if (res) {
-				memcpy(res, raw, prefix_len);
-				memcpy(res + prefix_len, version_hint, v_len);
-				memcpy(res + prefix_len + v_len,
-				       pos + pat_len, suffix_len + 1);
-			}
-			free(raw);
-			return res;
-		}
+		res = interpolate_nix_vars(raw, NULL, version_hint);
+		free(raw);
+		return res;
 	}
 
 	return raw;
@@ -148,47 +184,72 @@ struct nix_extract_ctx {
 	bool has_cmake_dep;
 	bool has_meson_dep;
 	bool is_flake;
+	bool in_src;
+	bool in_meta;
+	bool in_ignored;
 	char *todos;
 	size_t todo_len;
 	size_t todo_cap;
 };
 
-static void extract_list_idents(TSNode list_node, struct nix_extract_ctx *ctx,
-				struct rime_str_list *out)
+static void extract_deps_expr(TSNode expr, struct nix_extract_ctx *ctx,
+			      struct rime_str_list *out)
 {
+	const char *type = ts_node_type(expr);
 	uint32_t i;
-	uint32_t n = ts_node_named_child_count(list_node);
+	uint32_t n;
 
-	for (i = 0; i < n; i++) {
-		TSNode child = ts_node_named_child(list_node, i);
-		const char *ctype = ts_node_type(child);
+	if (strcmp(type, "list_expression") == 0) {
+		n = ts_node_named_child_count(expr);
+		for (i = 0; i < n; i++) {
+			TSNode child = ts_node_named_child(expr, i);
+			const char *ctype = ts_node_type(child);
 
-		if (strcmp(ctype, "variable_expression") == 0) {
-			char *name = node_text(child, ctx->src);
+			if (strcmp(ctype, "variable_expression") == 0) {
+				char *name = node_text(child, ctx->src);
 
-			if (name) {
-				if (strcmp(name, "cmake") == 0)
-					ctx->has_cmake_dep = true;
-				else if (strcmp(name, "meson") == 0)
-					ctx->has_meson_dep = true;
-				rime_str_list_push(out, name);
-				free(name);
+				if (name) {
+					if (strcmp(name, "cmake") == 0)
+						ctx->has_cmake_dep = true;
+					else if (strcmp(name, "meson") == 0)
+						ctx->has_meson_dep = true;
+					rime_str_list_push(out, name);
+					free(name);
+				}
+			} else if (strcmp(ctype, "select_expression") == 0) {
+				char *sel = node_text(child, ctx->src);
+
+				if (sel) {
+					const char *dot = strrchr(sel, '.');
+					const char *name = dot ? dot + 1 : sel;
+
+					rime_str_list_push(out, name);
+					free(sel);
+				}
+			} else {
+				append_todo(&ctx->todos, &ctx->todo_len,
+					    &ctx->todo_cap,
+					    "# TODO(rime-import): conditional or dynamic dependency expression in Nix list; review [deps]");
 			}
-		} else if (strcmp(ctype, "select_expression") == 0) {
-			char *sel = node_text(child, ctx->src);
-
-			if (sel) {
-				const char *dot = strrchr(sel, '.');
-				const char *name = dot ? dot + 1 : sel;
-
-				rime_str_list_push(out, name);
-				free(sel);
-			}
-		} else if (strcmp(ctype, "apply_expression") == 0 ||
-			   strcmp(ctype, "parenthesized_expression") == 0) {
-			append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
-				    "# TODO(rime-import): conditional or dynamic dependency expression in Nix list; review [deps]");
 		}
+	} else if (strcmp(type, "binary_expression") == 0) {
+		n = ts_node_named_child_count(expr);
+		for (i = 0; i < n; i++)
+			extract_deps_expr(ts_node_named_child(expr, i),
+					  ctx, out);
+	} else if (strcmp(type, "with_expression") == 0 ||
+		   strcmp(type, "parenthesized_expression") == 0) {
+		n = ts_node_named_child_count(expr);
+		for (i = 0; i < n; i++) {
+			TSNode child = ts_node_named_child(expr, i);
+
+			if (strcmp(type, "with_expression") == 0 && i == 0)
+				continue;
+			extract_deps_expr(child, ctx, out);
+		}
+	} else {
+		append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
+			    "# TODO(rime-import): conditional or dynamic dependency expression in Nix list; review [deps]");
 	}
 }
 
@@ -204,72 +265,100 @@ static void walk_ast(TSNode node, struct nix_extract_ctx *ctx)
 
 		if (!ts_node_is_null(attr_node) && !ts_node_is_null(expr_node)) {
 			char *key = node_text(attr_node, ctx->src);
+			bool prev_src = ctx->in_src;
+			bool prev_meta = ctx->in_meta;
+			bool prev_ignored = ctx->in_ignored;
 
 			if (key) {
-				if (strcmp(key, "pname") == 0 &&
-				    !ctx->recipe->package.name) {
-					ctx->recipe->package.name =
-						extract_string_literal(expr_node, ctx->src, NULL);
-				} else if (strcmp(key, "version") == 0 &&
-					   !ctx->recipe->package.upstream_version) {
-					ctx->recipe->package.upstream_version =
-						extract_string_literal(expr_node, ctx->src, NULL);
-				} else if (strcmp(key, "owner") == 0 && !ctx->gh_owner) {
-					ctx->gh_owner =
-						extract_string_literal(expr_node, ctx->src, NULL);
-				} else if (strcmp(key, "repo") == 0 && !ctx->gh_repo) {
-					ctx->gh_repo =
-						extract_string_literal(expr_node, ctx->src, NULL);
-				} else if ((strcmp(key, "rev") == 0 ||
-					    strcmp(key, "tag") == 0) && !ctx->gh_rev) {
-					ctx->gh_rev = extract_string_literal(
-						expr_node, ctx->src,
-						ctx->recipe->package.upstream_version);
-				} else if (strcmp(key, "url") == 0 && !ctx->fetch_url) {
-					ctx->fetch_url = extract_string_literal(
-						expr_node, ctx->src,
-						ctx->recipe->package.upstream_version);
-				} else if ((strcmp(key, "hash") == 0 ||
-					    strcmp(key, "sha256") == 0) && !ctx->nix_hash) {
-					ctx->nix_hash =
-						extract_string_literal(expr_node, ctx->src, NULL);
-				} else if (strcmp(key, "description") == 0 &&
-					   !ctx->recipe->package.description) {
-					ctx->recipe->package.description =
-						extract_string_literal(expr_node, ctx->src, NULL);
-				} else if (strcmp(key, "homepage") == 0 &&
-					   !ctx->recipe->package.homepage) {
-					ctx->recipe->package.homepage =
-						extract_string_literal(expr_node, ctx->src, NULL);
-				} else if (strcmp(key, "nativeBuildInputs") == 0 &&
-					   strcmp(ts_node_type(expr_node), "list_expression") == 0) {
-					extract_list_idents(expr_node, ctx,
-							    &ctx->recipe->u.cli.deps.build);
-				} else if (strcmp(key, "buildInputs") == 0 &&
-					   strcmp(ts_node_type(expr_node), "list_expression") == 0) {
-					extract_list_idents(expr_node, ctx,
-							    &ctx->recipe->u.cli.deps.dynamic);
-				} else if (strcmp(key, "cargoHash") == 0 ||
-					   strcmp(key, "cargoSha256") == 0) {
-					append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
-						    "# TODO(rime-import): Nix cargoHash/cargoSha256 NAR hash ignored; Cargo.lock will be used during build");
-				} else if (strcmp(key, "patches") == 0) {
-					append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
-						    "# TODO(rime-import): Nix patches detected; apply manually in [build].pre_build");
-				} else if (strcmp(key, "postInstall") == 0 ||
-					   strcmp(key, "postFixup") == 0 ||
-					   strcmp(key, "preBuild") == 0) {
-					append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
-						    "# TODO(rime-import): Nix custom build/install hook detected; port to [build] shell phases");
-				} else if (strcmp(key, "inputs") == 0 ||
-					   strcmp(key, "outputs") == 0) {
+				if (strcmp(key, "inputs") == 0 &&
+				    strcmp(ts_node_type(expr_node), "attrset_expression") == 0) {
 					ctx->is_flake = true;
+					ctx->in_ignored = true;
+				} else if (strcmp(key, "outputs") == 0 &&
+					   strcmp(ts_node_type(expr_node), "function_expression") == 0) {
+					ctx->is_flake = true;
+				} else if (strcmp(key, "passthru") == 0 ||
+					   strcmp(key, "tests") == 0) {
+					ctx->in_ignored = true;
+				} else if (!ctx->in_ignored && strcmp(key, "src") == 0) {
+					ctx->in_src = true;
+				} else if (!ctx->in_ignored && strcmp(key, "meta") == 0) {
+					ctx->in_meta = true;
+				} else if (ctx->in_ignored) {
+					/* skip */
+				} else if (ctx->in_src) {
+					if (strcmp(key, "owner") == 0 && !ctx->gh_owner) {
+						ctx->gh_owner = extract_string_literal(
+							expr_node, ctx->src, NULL);
+					} else if (strcmp(key, "repo") == 0 && !ctx->gh_repo) {
+						ctx->gh_repo = extract_string_literal(
+							expr_node, ctx->src, NULL);
+					} else if ((strcmp(key, "rev") == 0 ||
+						    strcmp(key, "tag") == 0) && !ctx->gh_rev) {
+						ctx->gh_rev = extract_string_literal(
+							expr_node, ctx->src, NULL);
+					} else if (strcmp(key, "url") == 0 && !ctx->fetch_url) {
+						ctx->fetch_url = extract_string_literal(
+							expr_node, ctx->src, NULL);
+					} else if ((strcmp(key, "hash") == 0 ||
+						    strcmp(key, "sha256") == 0) && !ctx->nix_hash) {
+						ctx->nix_hash = extract_string_literal(
+							expr_node, ctx->src, NULL);
+					}
+				} else if (ctx->in_meta) {
+					if (strcmp(key, "description") == 0 &&
+					    !ctx->recipe->package.description) {
+						ctx->recipe->package.description =
+							extract_string_literal(expr_node, ctx->src, NULL);
+					} else if (strcmp(key, "homepage") == 0 &&
+						   !ctx->recipe->package.homepage) {
+						ctx->recipe->package.homepage =
+							extract_string_literal(expr_node, ctx->src, NULL);
+					}
+				} else {
+					if (strcmp(key, "pname") == 0 &&
+					    !ctx->recipe->package.name) {
+						ctx->recipe->package.name =
+							extract_string_literal(expr_node, ctx->src, NULL);
+					} else if (strcmp(key, "version") == 0 &&
+						   !ctx->recipe->package.upstream_version) {
+						ctx->recipe->package.upstream_version =
+							extract_string_literal(expr_node, ctx->src, NULL);
+					} else if (strcmp(key, "nativeBuildInputs") == 0) {
+						extract_deps_expr(expr_node, ctx,
+								  &ctx->recipe->u.cli.deps.build);
+					} else if (strcmp(key, "buildInputs") == 0) {
+						extract_deps_expr(expr_node, ctx,
+								  &ctx->recipe->u.cli.deps.dynamic);
+					} else if (strcmp(key, "cargoHash") == 0 ||
+						   strcmp(key, "cargoSha256") == 0) {
+						append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
+							    "# TODO(rime-import): Nix cargoHash/cargoSha256 NAR hash ignored; Cargo.lock will be used during build");
+					} else if (strcmp(key, "patches") == 0) {
+						append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
+							    "# TODO(rime-import): Nix patches detected; apply manually in [build].pre_build");
+					} else if (strcmp(key, "postInstall") == 0 ||
+						   strcmp(key, "postFixup") == 0 ||
+						   strcmp(key, "preBuild") == 0) {
+						append_todo(&ctx->todos, &ctx->todo_len, &ctx->todo_cap,
+							    "# TODO(rime-import): Nix custom build/install hook detected; port to [build] shell phases");
+					}
 				}
 				free(key);
 			}
+
+			n = ts_node_named_child_count(node);
+			for (i = 0; i < n; i++)
+				walk_ast(ts_node_named_child(node, i), ctx);
+
+			ctx->in_src = prev_src;
+			ctx->in_meta = prev_meta;
+			ctx->in_ignored = prev_ignored;
+			return;
 		}
-	} else if (strcmp(type, "variable_expression") == 0 ||
-		   strcmp(type, "select_expression") == 0) {
+	} else if (!ctx->in_ignored &&
+		   (strcmp(type, "variable_expression") == 0 ||
+		    strcmp(type, "select_expression") == 0)) {
 		char *txt = node_text(node, ctx->src);
 
 		if (txt) {
@@ -337,12 +426,19 @@ int rime_import_nix(const char *path,
 		goto out_parser;
 	}
 
+	root = ts_tree_root_node(tree);
+	if (ts_node_has_error(root)) {
+		set_err(err, err_cap, "failed to parse Nix AST: syntax error");
+		ret = -EINVAL;
+		ts_tree_delete(tree);
+		goto out_parser;
+	}
+
 	rime_recipe_init(&recipe, RIME_RECIPE_CLI);
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.src = nix_src;
 	ctx.recipe = &recipe;
 
-	root = ts_tree_root_node(tree);
 	walk_ast(root, &ctx);
 
 	if (!recipe.package.name) {
@@ -357,10 +453,51 @@ int rime_import_nix(const char *path,
 	}
 
 	if (ctx.fetch_url) {
-		recipe.source.url = strdup(ctx.fetch_url);
+		char *interp = interpolate_nix_vars(
+			ctx.fetch_url,
+			recipe.package.name,
+			recipe.package.upstream_version);
+
+		if (interp) {
+			free(ctx.fetch_url);
+			ctx.fetch_url = interp;
+		}
+		if (strstr(ctx.fetch_url, "${") != NULL) {
+			append_todo(&ctx.todos, &ctx.todo_len, &ctx.todo_cap,
+				    "# TODO(rime-import): unresolved Nix string interpolation in [source].url; review manually");
+		}
+		if (strncmp(ctx.fetch_url, "mirror://", 9) == 0) {
+			char todo_line[640];
+
+			snprintf(todo_line, sizeof(todo_line),
+				 "# TODO(rime-import): Nix mirror:// URL '%s' cannot be fetched directly; replace with https:// URL",
+				 ctx.fetch_url);
+			append_todo(&ctx.todos, &ctx.todo_len, &ctx.todo_cap,
+				    todo_line);
+			recipe.source.url = strdup("https://example.invalid/source.tar.gz");
+		} else {
+			recipe.source.url = strdup(ctx.fetch_url);
+		}
 	} else if (ctx.gh_owner && ctx.gh_repo) {
-		const char *rev = ctx.gh_rev ? ctx.gh_rev :
-				  recipe.package.upstream_version;
+		const char *rev;
+
+		if (ctx.gh_rev) {
+			char *interp = interpolate_nix_vars(
+				ctx.gh_rev,
+				recipe.package.name,
+				recipe.package.upstream_version);
+
+			if (interp) {
+				free(ctx.gh_rev);
+				ctx.gh_rev = interp;
+			}
+			if (strstr(ctx.gh_rev, "${") != NULL) {
+				append_todo(&ctx.todos, &ctx.todo_len,
+					    &ctx.todo_cap,
+					    "# TODO(rime-import): unresolved Nix string interpolation in GitHub rev/tag; review manually");
+			}
+		}
+		rev = ctx.gh_rev ? ctx.gh_rev : recipe.package.upstream_version;
 		snprintf(url_buf, sizeof(url_buf),
 			 "https://github.com/%s/%s/archive/%s.tar.gz",
 			 ctx.gh_owner, ctx.gh_repo, rev);

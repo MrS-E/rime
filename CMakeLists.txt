@@ -121,6 +121,7 @@ add_executable(test_importers tests/test_importers.c)
 target_compile_options(test_importers PRIVATE -Wall -Wextra)
 target_compile_definitions(test_importers PRIVATE
 	RIME_BIN_PATH="$<TARGET_FILE:rime>"
+	RIME_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 target_link_libraries(test_importers PRIVATE rime_core)
 add_test(NAME test_importers COMMAND test_importers)
