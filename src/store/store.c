@@ -146,8 +146,19 @@ static int chmod_ro_tree_do(const char *path)
 			goto out;
 	}
 
-	if (chmod(path, (st.st_mode & 07777) & ~(S_IWUSR | S_IWGRP | S_IWOTH)) < 0)
-		ret = -errno;
+	if (S_ISREG(st.st_mode)) {
+		if (st.st_nlink > 1) {
+			ret = -EXDEV;
+			goto out;
+		}
+
+		if (chmod(path, (st.st_mode & 07777) &
+			  ~(S_IWUSR | S_IWGRP | S_IWOTH)) < 0)
+			ret = -errno;
+	} else if (S_ISDIR(st.st_mode)) {
+		if (chmod(path, 0555) < 0)
+			ret = -errno;
+	}
 out:
 	return ret;
 }

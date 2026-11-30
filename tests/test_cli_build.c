@@ -2155,6 +2155,59 @@ out:
 	return ret;
 }
 
+static int test_hardlink_rejection_end_to_end(const char *tmp_root,
+					      const char *rec_dir)
+{
+	int ret = 0;
+	char ext_file[PATH_MAX];
+	char empty_dir[PATH_MAX];
+	char empty_tgz[PATH_MAX];
+	char sha[RIME_SHA256_HEX_LEN + 1];
+	char rec_path[PATH_MAX];
+	char toml[4096];
+	struct stat st;
+	struct rime_proc_result res = { 0 };
+	const char *const argv[] = { RIME_BIN_PATH, "install", rec_path, NULL };
+
+	snprintf(ext_file, sizeof(ext_file), "%s/external_file", tmp_root);
+	write_text_file(ext_file, "content", 0644);
+
+	snprintf(empty_dir, sizeof(empty_dir), "%s/empty_dir", tmp_root);
+	rime_fs_mkdir_p(empty_dir, 0755);
+	snprintf(empty_tgz, sizeof(empty_tgz), "%s/empty.tar.gz", tmp_root);
+	make_tar_gz(tmp_root, "empty_dir", empty_tgz, sha);
+
+	snprintf(rec_path, sizeof(rec_path), "%s/hardlink.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"hl\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/ln %s $RIME_PREFIX/hardlink_target\"\n\n"
+		 "[outputs]\n"
+		 "bins = []\n",
+		 empty_tgz, sha, ext_file);
+	write_text_file(rec_path, toml, 0644);
+
+	/* Run install - expect failure */
+	CHECK(run_cmd(argv, NULL, NULL, NULL, &res) == 0);
+	CHECK(res.exit_code != 0);
+	rime_proc_result_free(&res);
+
+	/* Check external inode unchanged */
+	CHECK(stat(ext_file, &st) == 0 && (st.st_mode & 0777) == 0644);
+
+out:
+	rime_proc_result_free(&res);
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -2181,6 +2234,7 @@ int main(void)
 	    test_staged_symlink_escape_rejection(tmp_root) < 0 ||
 	    test_db_store_path_containment_in_gc_and_remove(tmp_root) < 0 ||
 	    test_upgrade_transfers_ownership_and_gc(tmp_root) < 0 ||
+	    test_hardlink_rejection_end_to_end(tmp_root, recipes_dir) < 0 ||
 	    test_rollback_restores_bins_and_remove_post_commit(tmp_root) < 0) {
 		ret = 1;
 	}
