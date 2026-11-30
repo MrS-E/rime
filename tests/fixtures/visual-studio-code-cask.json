@@ -1,33 +1,55 @@
 {
   "token": "visual-studio-code",
   "full_token": "visual-studio-code",
-  "version": "1.96.0",
-  "desc": "Open source code editor",
+  "version": "1.148.0",
+  "desc": "Open-source code editor",
   "homepage": "https://code.visualstudio.com/",
-  "url": "https://update.code.visualstudio.com/1.96.0/darwin-arm64/stable",
-  "sha256": "no_check",
+  "url": "https://update.code.visualstudio.com/1.148.0/darwin-arm64/stable",
+  "sha256": "5a6d11ecf8bed45860f81379bc55d1551e561c37076cb4ab8e2c562b3017e183",
   "auto_updates": true,
   "artifacts": [
-    { "app": ["Visual Studio Code.app"] },
-    {
-      "binary": [
-        "$APPDIR/Visual Studio Code.app/Contents/Resources/app/bin/code",
-        { "target": "$HOMEBREW_PREFIX/bin/code" },
-        { "target": "$HOMEBREW_PREFIX/bin/code-insiders" }
-      ]
-    },
     {
       "uninstall": [
         {
-          "quit": ["com.microsoft.VSCode"],
-          "launchctl": ["com.microsoft.VSCode.ShipIt"],
-          "delete": ["/Applications/Visual Studio Code.app"]
+          "launchctl": "com.microsoft.VSCode.ShipIt",
+          "quit": "com.microsoft.VSCode"
         }
       ]
     },
     {
+      "app": [
+        "Visual Studio Code.app"
+      ],
+      "target": "/Applications/Visual Studio Code.app"
+    },
+    {
+      "binary": [
+        "$APPDIR/Visual Studio Code.app/Contents/Resources/app/bin/code"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/code"
+    },
+    {
+      "binary": [
+        "$APPDIR/Visual Studio Code.app/Contents/Resources/app/bin/code-tunnel"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/code-tunnel"
+    },
+    {
       "zap": [
-        { "trash": ["~/Library/Application Support/Code"] }
+        {
+          "trash": [
+            "~/.vscode",
+            "~/Library/Application Support/Code",
+            "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.microsoft.vscode.sfl*",
+            "~/Library/Caches/com.microsoft.VSCode",
+            "~/Library/Caches/com.microsoft.VSCode.ShipIt",
+            "~/Library/HTTPStorages/com.microsoft.VSCode",
+            "~/Library/Preferences/ByHost/com.microsoft.VSCode.ShipIt.*.plist",
+            "~/Library/Preferences/com.microsoft.VSCode.helper.plist",
+            "~/Library/Preferences/com.microsoft.VSCode.plist",
+            "~/Library/Saved Application State/com.microsoft.VSCode.savedState"
+          ]
+        }
       ]
     }
   ]

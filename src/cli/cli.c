@@ -1573,6 +1573,7 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 
 	if (out_path) {
 		char tmp_path[PATH_MAX];
+		mode_t um;
 		int n;
 		int fd;
 		FILE *fp;
@@ -1589,6 +1590,17 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 		if (fd < 0) {
 			ret = -errno;
 			fprintf(err, "rime import: failed to create temp file for %s: %s\n",
+				out_path, strerror(-ret));
+			goto out_free;
+		}
+
+		um = umask(0);
+		umask(um);
+		if (fchmod(fd, 0666 & ~um) != 0) {
+			ret = -errno;
+			close(fd);
+			unlink(tmp_path);
+			fprintf(err, "rime import: failed to set mode on %s: %s\n",
 				out_path, strerror(-ret));
 			goto out_free;
 		}

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define PLACEHOLDER_SHA256 \
@@ -25,6 +26,25 @@ static void set_err(char *err, size_t err_cap, const char *fmt, ...)
 		vsnprintf(err, err_cap, fmt, ap);
 		va_end(ap);
 	}
+}
+
+static bool is_json_file_name(const char *s)
+{
+	size_t len = strlen(s);
+
+	return len > 5 && strcmp(s + len - 5, ".json") == 0;
+}
+
+static bool is_local_path(const char *s)
+{
+	return strchr(s, '/') != NULL || is_json_file_name(s);
+}
+
+static bool is_regular_file(const char *path)
+{
+	struct stat st;
+
+	return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static bool is_valid_sha256_hex(const char *s)
@@ -51,7 +71,7 @@ static bool is_valid_brew_token(const char *s)
 	bool ok = true;
 	size_t i;
 
-	if (!s || !*s) {
+	if (!s || !*s || strlen(s) > 128 || !isalnum((unsigned char)s[0])) {
 		ok = false;
 		goto out;
 	}
@@ -213,6 +233,7 @@ int rime_import_brew_formula(const char *name_or_path,
 	size_t source_todo_len = 0;
 	size_t source_todo_cap = 0;
 	char todo_line[512];
+	int n;
 
 	if (!name_or_path || !*name_or_path || !out_toml) {
 		ret = -EINVAL;
@@ -224,13 +245,17 @@ int rime_import_brew_formula(const char *name_or_path,
 
 	rime_recipe_init(&recipe, RIME_RECIPE_CLI);
 
-	if (access(name_or_path, R_OK) == 0) {
+	if (is_local_path(name_or_path) && is_regular_file(name_or_path)) {
 		ret = rime_fs_read_file(name_or_path, &json_buf, &json_len);
 		if (ret != 0) {
 			set_err(err, err_cap, "failed to read %s: %s",
 				name_or_path, strerror(-ret));
 			goto out_recipe;
 		}
+	} else if (is_json_file_name(name_or_path)) {
+		set_err(err, err_cap, "JSON file not found: %s", name_or_path);
+		ret = -ENOENT;
+		goto out_recipe;
 	} else {
 		if (!is_valid_brew_token(name_or_path)) {
 			set_err(err, err_cap, "invalid Homebrew formula token '%s'",
@@ -238,9 +263,13 @@ int rime_import_brew_formula(const char *name_or_path,
 			ret = -EINVAL;
 			goto out_recipe;
 		}
-		snprintf(url_buf, sizeof(url_buf),
-			 "https://formulae.brew.sh/api/formula/%s.json",
-			 name_or_path);
+		n = snprintf(url_buf, sizeof(url_buf),
+			     "https://formulae.brew.sh/api/formula/%s.json",
+			     name_or_path);
+		if (n < 0 || (size_t)n >= sizeof(url_buf)) {
+			ret = -ENAMETOOLONG;
+			goto out_recipe;
+		}
 		ret = rime_fetch_url_to_buf(url_buf, &json_buf, &json_len,
 					    err, err_cap);
 		if (ret != 0)
@@ -369,7 +398,12 @@ int rime_import_brew_formula(const char *name_or_path,
 		ret = -ENOMEM;
 		goto out_doc;
 	}
-	snprintf(origin_buf, sizeof(origin_buf), "homebrew/core:%s", name_str);
+	n = snprintf(origin_buf, sizeof(origin_buf), "homebrew/core:%s",
+		     name_str);
+	if (n < 0 || (size_t)n >= sizeof(origin_buf)) {
+		ret = -ENAMETOOLONG;
+		goto out_doc;
+	}
 	recipe.source.origin_ref = strdup(origin_buf);
 	if (!recipe.source.origin_ref) {
 		ret = -ENOMEM;
@@ -457,7 +491,7 @@ int rime_import_brew_formula(const char *name_or_path,
 		goto out_doc;
 
 	ret = append_todo(&todos, &todos_len, &todos_cap,
-			  "# TODO(rime-import): Homebrew bottles are ignored; verify build preset, flags, and [outputs].bins\n");
+			"# TODO(rime-import): Homebrew bottles are ignored; build preset was inferred from build_dependencies (cmake, meson, rust, else make); verify preset, flags, and [outputs].bins\n");
 	if (ret != 0)
 		goto out_doc;
 
@@ -498,6 +532,8 @@ out_toml:
 out_doc:
 	yyjson_doc_free(doc);
 out_recipe:
+	free(todos);
+	free(source_todo);
 	free(json_buf);
 	rime_recipe_free(&recipe);
 out:

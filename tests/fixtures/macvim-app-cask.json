@@ -1,0 +1,149 @@
+{
+  "token": "macvim-app",
+  "full_token": "macvim-app",
+  "version": "184,9.2.1252",
+  "desc": "Text editor",
+  "homepage": "https://github.com/macvim-dev/macvim",
+  "url": "https://github.com/macvim-dev/macvim/releases/download/release-184/MacVim.dmg",
+  "sha256": "9e980b758b3855deb8dca78b05335c85bfd3592a79d5d52ce104b3f20ed4f6e8",
+  "auto_updates": true,
+  "artifacts": [
+    {
+      "app": [
+        "MacVim.app"
+      ],
+      "target": "/Applications/MacVim.app"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "gview"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/gview"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "gvim"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/gvim"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "gvimdiff"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/gvimdiff"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "gvimex"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/gvimex"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "mview"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/mview"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "mvim"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/mvim"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "mvimex"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/mvimex"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "view"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/view"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "vim"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/vim"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "vimdiff"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/vimdiff"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "vimex"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/vimex"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "vi"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/vi"
+    },
+    {
+      "binary": [
+        "$APPDIR/MacVim.app/Contents/bin/mvim",
+        {
+          "target": "mvimdiff"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/mvimdiff"
+    },
+    {
+      "zap": [
+        {
+          "trash": [
+            "~/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/org.vim.macvim.sfl*",
+            "~/Library/Caches/org.vim.MacVim",
+            "~/Library/HTTPStorages/org.vim.MacVim",
+            "~/Library/Preferences/org.vim.MacVim.LSSharedFileList.plist",
+            "~/Library/Preferences/org.vim.MacVim.plist",
+            "~/Library/WebKit/org.vim.MacVim"
+          ]
+        }
+      ]
+    }
+  ]
+}

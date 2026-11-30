@@ -1,0 +1,80 @@
+{
+  "token": "wezterm",
+  "full_token": "wezterm",
+  "version": "20240203-110809,5046fc22",
+  "desc": "GPU-accelerated cross-platform terminal emulator and multiplexer",
+  "homepage": "https://wezterm.org/",
+  "url": "https://github.com/wezterm/wezterm/releases/download/20240203-110809-5046fc22/WezTerm-macos-20240203-110809-5046fc22.zip",
+  "sha256": "e77388cad55f2e9da95a220a89206a6c58f865874a629b7c3ea3c162f5692224",
+  "auto_updates": null,
+  "artifacts": [
+    {
+      "app": [
+        "WezTerm-macos-20240203-110809-5046fc22/WezTerm.app"
+      ],
+      "target": "/Applications/WezTerm.app"
+    },
+    {
+      "binary": [
+        "$APPDIR/WezTerm.app/Contents/MacOS/wezterm"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/wezterm"
+    },
+    {
+      "binary": [
+        "$APPDIR/WezTerm.app/Contents/MacOS/wezterm-gui"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/wezterm-gui"
+    },
+    {
+      "binary": [
+        "$APPDIR/WezTerm.app/Contents/MacOS/wezterm-mux-server"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/wezterm-mux-server"
+    },
+    {
+      "binary": [
+        "$APPDIR/WezTerm.app/Contents/MacOS/strip-ansi-escapes"
+      ],
+      "target": "$HOMEBREW_PREFIX/bin/strip-ansi-escapes"
+    },
+    {
+      "bash_completion": [
+        "$APPDIR/WezTerm.app/Contents/Resources/shell-completion/bash",
+        {
+          "target": "wezterm"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/etc/bash_completion.d/wezterm"
+    },
+    {
+      "zsh_completion": [
+        "$APPDIR/WezTerm.app/Contents/Resources/shell-completion/zsh",
+        {
+          "target": "_wezterm"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/share/zsh/site-functions/_wezterm"
+    },
+    {
+      "fish_completion": [
+        "$APPDIR/WezTerm.app/Contents/Resources/shell-completion/fish",
+        {
+          "target": "wezterm.fish"
+        }
+      ],
+      "target": "$HOMEBREW_PREFIX/share/fish/vendor_completions.d/wezterm.fish"
+    },
+    {
+      "zap": [
+        {
+          "trash": [
+            "~/.local/share/wezterm",
+            "~/Library/Application Support/wezterm",
+            "~/Library/Saved Application State/com.github.wez.wezterm.savedState"
+          ]
+        }
+      ]
+    }
+  ]
+}

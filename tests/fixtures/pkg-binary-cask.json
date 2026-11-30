@@ -1,0 +1,11 @@
+{
+  "token": "example-pkg-tool",
+  "version": "2.1.0",
+  "url": "https://example.invalid/example-pkg-tool-2.1.0.pkg",
+  "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "auto_updates": false,
+  "artifacts": [
+    { "pkg": ["ExamplePkgTool.pkg"] },
+    { "binary": ["$APPDIR/ExamplePkgTool.app/Contents/MacOS/example-pkg-tool"] }
+  ]
+}

@@ -11,10 +11,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define PLACEHOLDER_SHA256 \
 	"0000000000000000000000000000000000000000000000000000000000000000"
+#define APPDIR_PREFIX "$APPDIR/"
+#define TODO_LINE_CAP 1024
 
 static void set_err(char *err, size_t err_cap, const char *fmt, ...)
 {
@@ -41,13 +44,70 @@ static bool is_valid_brew_token(const char *s)
 		unsigned char c = (unsigned char)s[i];
 
 		if (!(isalnum(c) || c == '-' || c == '_' || c == '.' ||
-		      c == '+')) {
+		      c == '+' || c == '@')) {
 			ok = false;
 			goto out;
 		}
 	}
 out:
 	return ok;
+}
+
+static bool is_json_file_name(const char *s)
+{
+	size_t len = strlen(s);
+
+	return len > 5 && strcmp(s + len - 5, ".json") == 0;
+}
+
+static bool is_local_path(const char *s)
+{
+	return strchr(s, '/') != NULL || is_json_file_name(s);
+}
+
+static bool is_regular_file(const char *path)
+{
+	struct stat st;
+
+	return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static const char *path_base(const char *path)
+{
+	const char *base = strrchr(path, '/');
+
+	return base ? base + 1 : path;
+}
+
+static bool str_list_has(const struct rime_str_list *list, const char *s)
+{
+	bool found = false;
+	size_t i;
+
+	for (i = 0; i < list->count; i++) {
+		if (strcmp(list->items[i], s) == 0) {
+			found = true;
+			break;
+		}
+	}
+	return found;
+}
+
+static bool is_unsafe_relative(const char *p)
+{
+	size_t len = strlen(p);
+	bool unsafe = true;
+
+	if (len == 0 || p[0] == '/')
+		goto out;
+	if (strcmp(p, "..") == 0 || strncmp(p, "../", 3) == 0)
+		goto out;
+	if (strstr(p, "/../") != NULL ||
+	    (len >= 3 && strcmp(p + len - 3, "/..") == 0))
+		goto out;
+	unsafe = false;
+out:
+	return unsafe;
 }
 
 static int dup_json_string(char **out, yyjson_val *val)
@@ -109,6 +169,31 @@ out:
 	return ret;
 }
 
+static int append_alias_todo(struct rime_str_list *seen, const char *target,
+			     const char *source, char **todos, size_t *todo_len,
+			     size_t *todo_cap)
+{
+	int ret = 0;
+	char line[TODO_LINE_CAP];
+
+	if (str_list_has(seen, target))
+		goto out;
+	ret = rime_str_list_push(seen, target);
+	if (ret != 0)
+		goto out;
+	if (source)
+		snprintf(line, sizeof(line),
+			 "# TODO(rime-import): Homebrew binary target '%s' for '%s' is an alias the recipe format cannot express",
+			 target, source);
+	else
+		snprintf(line, sizeof(line),
+			 "# TODO(rime-import): Homebrew binary target '%s' could not be matched to a binary",
+			 target);
+	ret = append_todo(todos, todo_len, todo_cap, line);
+out:
+	return ret;
+}
+
 static int push_json_str_or_arr(struct rime_str_list *list, yyjson_val *val)
 {
 	int ret = 0;
@@ -129,6 +214,86 @@ static int push_json_str_or_arr(struct rime_str_list *list, yyjson_val *val)
 					goto out;
 			}
 		}
+	}
+out:
+	return ret;
+}
+
+static int replace_str_item(struct rime_str_list *list, size_t idx,
+			    const char *val)
+{
+	int ret = 0;
+	char *dup = strdup(val);
+
+	if (!dup) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	free(list->items[idx]);
+	list->items[idx] = dup;
+out:
+	return ret;
+}
+
+static int push_binary_pair(struct rime_str_list *sources,
+			    struct rime_str_list *targets,
+			    const char *source, const char *target)
+{
+	int ret;
+
+	ret = rime_str_list_push(sources, source);
+	if (ret == 0)
+		ret = rime_str_list_push(targets, target);
+	return ret;
+}
+
+/*
+ * Homebrew binary stanzas come in two shapes: an in-array {"target": ...}
+ * object that aliases the preceding source, and a sibling "target" key that
+ * aliases the single source of the stanza. Both are kept positionally in
+ * sources[i] / targets[i], with an empty target meaning "no alias".
+ */
+static int parse_binary_stanza(yyjson_val *entry, yyjson_val *sources,
+			       struct rime_str_list *raw_binaries,
+			       struct rime_str_list *binary_targets)
+{
+	int ret = 0;
+	size_t idx;
+	size_t max;
+	size_t first = raw_binaries->count;
+	size_t stanza_count;
+	yyjson_val *item;
+	yyjson_val *target;
+	yyjson_val *sibling = yyjson_obj_get(entry, "target");
+
+	yyjson_arr_foreach(sources, idx, max, item) {
+		target = yyjson_is_obj(item) ?
+			 yyjson_obj_get(item, "target") : NULL;
+		if (yyjson_is_str(item)) {
+			ret = push_binary_pair(raw_binaries, binary_targets,
+					       yyjson_get_str(item), "");
+		} else if (yyjson_is_str(target)) {
+			if (raw_binaries->count > first)
+				ret = replace_str_item(binary_targets,
+						       binary_targets->count - 1,
+						       yyjson_get_str(target));
+			else
+				ret = push_binary_pair(raw_binaries,
+						       binary_targets, "",
+						       yyjson_get_str(target));
+		}
+		if (ret != 0)
+			goto out;
+	}
+
+	if (yyjson_is_str(sibling)) {
+		stanza_count = raw_binaries->count - first;
+		if (stanza_count == 1)
+			ret = replace_str_item(binary_targets, first,
+					       yyjson_get_str(sibling));
+		else
+			ret = push_binary_pair(raw_binaries, binary_targets,
+					       "", yyjson_get_str(sibling));
 	}
 out:
 	return ret;
@@ -194,25 +359,10 @@ static int parse_artifacts(yyjson_val *artifacts, struct rime_recipe *recipe,
 
 		v = yyjson_obj_get(entry, "binary");
 		if (v && yyjson_is_arr(v)) {
-			size_t bidx;
-			size_t bmax;
-			yyjson_val *bitem;
-
-			yyjson_arr_foreach(v, bidx, bmax, bitem) {
-				if (yyjson_is_str(bitem)) {
-					ret = rime_str_list_push(raw_binaries,
-								 yyjson_get_str(bitem));
-				} else if (yyjson_is_obj(bitem)) {
-					yyjson_val *target = yyjson_obj_get(bitem,
-									    "target");
-
-					if (yyjson_is_str(target))
-						ret = rime_str_list_push(binary_targets,
-									 yyjson_get_str(target));
-				}
-				if (ret != 0)
-					goto out;
-			}
+			ret = parse_binary_stanza(entry, v, raw_binaries,
+						  binary_targets);
+			if (ret != 0)
+				goto out;
 		}
 
 		v = yyjson_obj_get(entry, "uninstall");
@@ -303,35 +453,74 @@ out:
 	return ret;
 }
 
+static int normalize_cask_name(struct rime_recipe *recipe, char **todos,
+			       size_t *todo_len, size_t *todo_cap)
+{
+	int ret = 0;
+	char *orig = NULL;
+	char line[TODO_LINE_CAP];
+	char *at;
+
+	if (!recipe->package.name || !strchr(recipe->package.name, '@'))
+		goto out;
+	orig = strdup(recipe->package.name);
+	if (!orig) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (at = recipe->package.name; *at; at++) {
+		if (*at == '@')
+			*at = '-';
+	}
+	snprintf(line, sizeof(line),
+		 "# TODO(rime-import): normalized Homebrew cask name '%s' -> '%s'",
+		 orig, recipe->package.name);
+	ret = append_todo(todos, todo_len, todo_cap, line);
+out:
+	free(orig);
+	return ret;
+}
+
 static int normalize_cask_binaries(struct rime_recipe *recipe,
 				   const struct rime_str_list *raw_binaries,
 				   const struct rime_str_list *targets,
+				   struct rime_str_list *alias_seen,
 				   char **todos, size_t *todo_len,
 				   size_t *todo_cap)
 {
 	int ret = 0;
 	size_t i;
-	const char *appdir = "$APPDIR/";
+	const char *artifact = recipe->u.cask.artifact;
+	const char *app_name = artifact ? path_base(artifact) : "";
+	size_t app_len = strlen(app_name);
+	size_t appdir_len = strlen(APPDIR_PREFIX);
 
 	for (i = 0; i < raw_binaries->count; i++) {
 		const char *raw = raw_binaries->items[i];
+		const char *target = targets->items[i];
 		const char *relative = raw;
-		size_t appdir_len = strlen(appdir);
 
-		if (strncmp(raw, appdir, appdir_len) == 0) {
-			const char *artifact = recipe->u.cask.artifact;
-			size_t artifact_len = artifact ? strlen(artifact) : 0;
+		if (*raw == '\0') {
+			ret = append_alias_todo(alias_seen, target, NULL,
+						todos, todo_len, todo_cap);
+			if (ret != 0)
+				goto out;
+			continue;
+		}
 
-			if (!artifact || strncmp(raw + appdir_len, artifact,
-						 artifact_len) != 0 ||
-			    raw[appdir_len + artifact_len] != '/') {
+		if (strncmp(raw, APPDIR_PREFIX, appdir_len) == 0) {
+			const char *rest = raw + appdir_len;
+
+			if (app_len == 0 ||
+			    strncmp(rest, app_name, app_len) != 0 ||
+			    rest[app_len] != '/') {
 				ret = append_todo(todos, todo_len, todo_cap,
 					"# TODO(rime-import): skipped binary outside the selected app artifact");
 				if (ret != 0)
 					goto out;
 				continue;
 			}
-			relative = raw + appdir_len + artifact_len + 1;
+			relative = rest + app_len + 1;
 		} else if (raw[0] == '/' || raw[0] == '$') {
 			ret = append_todo(todos, todo_len, todo_cap,
 				"# TODO(rime-import): skipped binary path not relative to the selected app artifact");
@@ -340,43 +529,25 @@ static int normalize_cask_binaries(struct rime_recipe *recipe,
 			continue;
 		}
 
-		if (!*relative || strstr(relative, "../") != NULL ||
-		    strcmp(relative, "..") == 0) {
+		if (is_unsafe_relative(relative)) {
 			ret = append_todo(todos, todo_len, todo_cap,
 				"# TODO(rime-import): skipped unsafe cask binary path");
 			if (ret != 0)
 				goto out;
 			continue;
 		}
-		ret = rime_str_list_push(&recipe->u.cask.binaries, relative);
-		if (ret != 0)
-			goto out;
-	}
 
-	for (i = 0; i < targets->count; i++) {
-		const char *target = targets->items[i];
-		const char *base = strrchr(target, '/');
-		size_t j;
-		bool matched = false;
-
-		base = base ? base + 1 : target;
-		for (j = 0; j < recipe->u.cask.binaries.count; j++) {
-			const char *binary = recipe->u.cask.binaries.items[j];
-			const char *binary_base = strrchr(binary, '/');
-
-			binary_base = binary_base ? binary_base + 1 : binary;
-			if (strcmp(base, binary_base) == 0) {
-				matched = true;
-				break;
-			}
+		if (!str_list_has(&recipe->u.cask.binaries, relative)) {
+			ret = rime_str_list_push(&recipe->u.cask.binaries,
+						 relative);
+			if (ret != 0)
+				goto out;
 		}
-		if (!matched) {
-			char line[512];
 
-			snprintf(line, sizeof(line),
-				 "# TODO(rime-import): Homebrew binary target '%s' is an alias that the recipe format cannot express",
-				 target);
-			ret = append_todo(todos, todo_len, todo_cap, line);
+		if (*target != '\0' &&
+		    strcmp(path_base(target), path_base(relative)) != 0) {
+			ret = append_alias_todo(alias_seen, target, raw,
+						todos, todo_len, todo_cap);
 			if (ret != 0)
 				goto out;
 		}
@@ -398,6 +569,7 @@ int rime_import_brew_cask(const char *token_or_path,
 	struct rime_recipe recipe;
 	struct rime_str_list raw_binaries = { 0 };
 	struct rime_str_list binary_targets = { 0 };
+	struct rime_str_list alias_seen = { 0 };
 	char url_buf[512];
 	char origin_buf[256];
 	char *todos = NULL;
@@ -422,13 +594,17 @@ int rime_import_brew_cask(const char *token_or_path,
 
 	rime_recipe_init(&recipe, RIME_RECIPE_CASK);
 
-	if (access(token_or_path, R_OK) == 0) {
+	if (is_local_path(token_or_path) && is_regular_file(token_or_path)) {
 		ret = rime_fs_read_file(token_or_path, &json_buf, &json_len);
 		if (ret != 0) {
 			set_err(err, err_cap, "failed to read %s: %s",
 				token_or_path, strerror(-ret));
 			goto out_recipe;
 		}
+	} else if (is_json_file_name(token_or_path)) {
+		set_err(err, err_cap, "JSON file not found: %s", token_or_path);
+		ret = -ENOENT;
+		goto out_recipe;
 	} else {
 		if (!is_valid_brew_token(token_or_path)) {
 			set_err(err, err_cap, "invalid Homebrew cask token '%s'",
@@ -476,6 +652,10 @@ int rime_import_brew_cask(const char *token_or_path,
 		if (!recipe.package.name)
 			ret = -ENOMEM;
 	}
+	if (ret != 0)
+		goto out_doc;
+
+	ret = normalize_cask_name(&recipe, &todos, &todo_len, &todo_cap);
 	if (ret != 0)
 		goto out_doc;
 
@@ -551,8 +731,13 @@ int rime_import_brew_cask(const char *token_or_path,
 	}
 	if (recipe.u.cask.install_type == RIME_CASK_APP) {
 		ret = normalize_cask_binaries(&recipe, &raw_binaries,
-					      &binary_targets, &todos,
-					      &todo_len, &todo_cap);
+					      &binary_targets, &alias_seen,
+					      &todos, &todo_len, &todo_cap);
+		if (ret != 0)
+			goto out_doc;
+	} else if (raw_binaries.count > 0) {
+		ret = append_todo(&todos, &todo_len, &todo_cap,
+			"# TODO(rime-import): binary stanzas are ignored for pkg casks; review manually");
 		if (ret != 0)
 			goto out_doc;
 	}
@@ -597,6 +782,7 @@ out_recipe:
 	free(json_buf);
 	rime_str_list_free(&raw_binaries);
 	rime_str_list_free(&binary_targets);
+	rime_str_list_free(&alias_seen);
 	rime_recipe_free(&recipe);
 out:
 	return ret;
