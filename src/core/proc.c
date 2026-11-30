@@ -417,7 +417,9 @@ int rime_proc_run(const struct rime_proc_opts *opts,
 	int out_pipe[2] = { -1, -1 };
 	int err_pipe[2] = { -1, -1 };
 	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t attr;
 	bool fa_init = false;
+	bool attr_init = false;
 	bool has_stdin;
 	int rc;
 	pid_t pid = -1;
@@ -513,17 +515,30 @@ int rime_proc_run(const struct rime_proc_opts *opts,
 		}
 	}
 
+	rc = posix_spawnattr_init(&attr);
+	if (rc != 0) {
+		ret = -rc;
+		goto out_fa;
+	}
+	attr_init = true;
+
+	rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+	if (rc != 0) {
+		ret = -rc;
+		goto out_attr;
+	}
+
 	envp = (char *const *)(opts->envp ? opts->envp : (const char *const *)environ);
 	if (opts->use_path) {
-		rc = posix_spawnp(&pid, opts->argv[0], &fa, NULL,
+		rc = posix_spawnp(&pid, opts->argv[0], &fa, &attr,
 				  (char *const *)opts->argv, envp);
 	} else {
-		rc = posix_spawn(&pid, opts->argv[0], &fa, NULL,
+		rc = posix_spawn(&pid, opts->argv[0], &fa, &attr,
 				 (char *const *)opts->argv, envp);
 	}
 	if (rc != 0) {
 		ret = -rc;
-		goto out_fa;
+		goto out_attr;
 	}
 	spawned = true;
 
@@ -562,6 +577,9 @@ int rime_proc_run(const struct rime_proc_opts *opts,
 		err_cb.data = NULL;
 	}
 
+out_attr:
+	if (attr_init)
+		posix_spawnattr_destroy(&attr);
 out_fa:
 	if (fa_init)
 		posix_spawn_file_actions_destroy(&fa);

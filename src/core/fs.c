@@ -157,6 +157,24 @@ out:
 	return ret;
 }
 
+static bool is_lexical_root(const char *path)
+{
+	const char *p;
+	bool is_root = false;
+
+	if (path && path[0] == '/') {
+		is_root = true;
+		for (p = path; *p != '\0'; p++) {
+			if (*p != '/') {
+				is_root = false;
+				break;
+			}
+		}
+	}
+
+	return is_root;
+}
+
 int rime_fs_rm_rf(const char *path)
 {
 	int ret = 0;
@@ -167,6 +185,11 @@ int rime_fs_rm_rf(const char *path)
 		goto out;
 	}
 
+	if (is_lexical_root(path)) {
+		ret = -EPERM;
+		goto out;
+	}
+
 	if (lstat(path, &st) < 0) {
 		if (errno != ENOENT)
 			ret = -errno;
@@ -174,6 +197,12 @@ int rime_fs_rm_rf(const char *path)
 	}
 
 	if (S_ISDIR(st.st_mode)) {
+		char resolved[PATH_MAX];
+
+		if (realpath(path, resolved) && strcmp(resolved, "/") == 0) {
+			ret = -EPERM;
+			goto out;
+		}
 		ret = rm_rf_dir_do(path, st.st_mode);
 	} else {
 		if (unlink(path) < 0)

@@ -6,6 +6,7 @@
 #include "yyjson/yyjson.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,6 +174,16 @@ static int test_fs_ops(const char *tmp_root)
 
 	CHECK(rime_fs_rm_rf(ro_dir) == 0);
 	CHECK(rime_fs_exists(ro_dir, &exists) == 0 && !exists);
+
+	/* Guard against deleting '/' while still allowing unlinking a symlink to '/' */
+	CHECK(rime_fs_rm_rf("/") == -EPERM);
+	CHECK(rime_fs_rm_rf("///") == -EPERM);
+	CHECK(rime_fs_rm_rf("/.") == -EPERM);
+
+	snprintf(link_path, sizeof(link_path), "%s/root_symlink", tmp_root);
+	CHECK(rime_fs_symlink_atomic("/", link_path) == 0);
+	CHECK(rime_fs_rm_rf(link_path) == 0);
+	CHECK(rime_fs_exists(link_path, &exists) == 0 && !exists);
 out:
 	free(read_data);
 	return ret;
@@ -189,7 +200,21 @@ static int test_proc_spawn(const char *tmp_root)
 	const char *pwd_argv[] = { "/bin/pwd", NULL };
 	const char *false_argv[] = { "/usr/bin/false", NULL };
 	const char *true_argv[] = { "/usr/bin/true", NULL };
+	const char *missing_argv[] = { "/nonexistent/rime/binary", NULL };
+	const char *awk_argv[] = {
+		"/usr/bin/awk",
+		"BEGIN { s = sprintf(\"%0255d\", 0); "
+		"for (i = 0; i < 1024; i++) { "
+		"print s > \"/dev/stdout\"; print s > \"/dev/stderr\"; } }",
+		NULL,
+	};
 	char resolved_tmp[PATH_MAX];
+	char *big_in = NULL;
+	size_t big_len = 262144;
+	size_t i;
+	int leak_pipe[2] = { -1, -1 };
+	char fd_check_cmd[128];
+	const char *sh_argv[4] = { "/bin/sh", "-c", fd_check_cmd, NULL };
 
 	rime_env_list_init(&env);
 	memset(&res, 0, sizeof(res));
@@ -247,7 +272,78 @@ static int test_proc_spawn(const char *tmp_root)
 	opts.envp = rime_env_list_envp(&env);
 	CHECK(rime_proc_run(&opts, &res) == 0);
 	CHECK(res.exit_code == 1);
+	rime_proc_result_free(&res);
+
+	/* Simultaneous stdout and stderr larger than 64 KB pipe buffer */
+	memset(&opts, 0, sizeof(opts));
+	opts.argv = awk_argv;
+	opts.envp = rime_env_list_envp(&env);
+	CHECK(rime_proc_run(&opts, &res) == 0);
+	CHECK(res.exit_code == 0);
+	CHECK(res.stdout_len == 262144);
+	CHECK(res.stderr_len == 262144);
+	rime_proc_result_free(&res);
+
+	/* Stdin larger than 64 KB pipe buffer */
+	big_in = malloc(big_len);
+	CHECK(big_in != NULL);
+	for (i = 0; i < big_len; i++)
+		big_in[i] = (char)('A' + (i % 26));
+
+	memset(&opts, 0, sizeof(opts));
+	opts.argv = cat_argv;
+	opts.envp = rime_env_list_envp(&env);
+	opts.stdin_data = big_in;
+	opts.stdin_len = big_len;
+	CHECK(rime_proc_run(&opts, &res) == 0);
+	CHECK(res.exit_code == 0);
+	CHECK(res.stdout_len == big_len);
+	CHECK(memcmp(res.stdout_buf, big_in, big_len) == 0);
+	rime_proc_result_free(&res);
+
+	/* Capture truncation at max_capture without blocking */
+	memset(&opts, 0, sizeof(opts));
+	opts.argv = cat_argv;
+	opts.envp = rime_env_list_envp(&env);
+	opts.stdin_data = big_in;
+	opts.stdin_len = big_len;
+	opts.max_capture = 1000;
+	CHECK(rime_proc_run(&opts, &res) == 0);
+	CHECK(res.exit_code == 0);
+	CHECK(res.stdout_len == 1000);
+	CHECK(memcmp(res.stdout_buf, big_in, 1000) == 0);
+	rime_proc_result_free(&res);
+
+	/* Missing executable and missing cwd return -ENOENT */
+	memset(&opts, 0, sizeof(opts));
+	opts.argv = missing_argv;
+	opts.envp = rime_env_list_envp(&env);
+	CHECK(rime_proc_run(&opts, &res) == -ENOENT);
+	rime_proc_result_free(&res);
+
+	memset(&opts, 0, sizeof(opts));
+	opts.argv = true_argv;
+	opts.envp = rime_env_list_envp(&env);
+	opts.cwd = "/nonexistent/rime/cwd";
+	CHECK(rime_proc_run(&opts, &res) == -ENOENT);
+	rime_proc_result_free(&res);
+
+	/* Parent FDs without FD_CLOEXEC are not inherited by spawned child */
+	CHECK(pipe(leak_pipe) == 0);
+	snprintf(fd_check_cmd, sizeof(fd_check_cmd),
+		 "if (: >&%d) 2>/dev/null; then exit 42; else exit 0; fi",
+		 leak_pipe[1]);
+	memset(&opts, 0, sizeof(opts));
+	opts.argv = sh_argv;
+	opts.envp = rime_env_list_envp(&env);
+	CHECK(rime_proc_run(&opts, &res) == 0);
+	CHECK(res.exit_code == 0);
 out:
+	if (leak_pipe[0] >= 0)
+		close(leak_pipe[0]);
+	if (leak_pipe[1] >= 0)
+		close(leak_pipe[1]);
+	free(big_in);
 	rime_proc_result_free(&res);
 	rime_env_list_free(&env);
 	return ret;
