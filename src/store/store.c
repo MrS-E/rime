@@ -467,13 +467,21 @@ static int check_bin_conflicts(struct rime_db *db,
 		snprintf(link_path, sizeof(link_path), "%s/%s",
 			 paths->bin_dir, bname);
 
-		if (lstat(link_path, &st) == 0 && !S_ISLNK(st.st_mode) &&
-		    !force) {
-			set_err(err, err_cap,
-				"bin path '%s' exists as non-symlink (pass --force to overwrite)",
-				link_path);
-			ret = -EEXIST;
-			goto out_free;
+		if (lstat(link_path, &st) == 0 && !S_ISLNK(st.st_mode)) {
+			if (S_ISDIR(st.st_mode)) {
+				set_err(err, err_cap,
+					"bin path '%s' exists as a directory",
+					link_path);
+				ret = -EISDIR;
+				goto out_free;
+			}
+			if (!force) {
+				set_err(err, err_cap,
+					"bin path '%s' exists as non-symlink (pass --force to overwrite)",
+					link_path);
+				ret = -EEXIST;
+				goto out_free;
+			}
 		}
 
 		if (force)
@@ -517,30 +525,591 @@ out:
 	return ret;
 }
 
+static int validate_db_store_entry(const struct rime_paths *paths,
+				   const char *store_id,
+				   const char *store_path,
+				   char *err, size_t err_cap)
+{
+	int ret = 0;
+	char expected[PATH_MAX];
+	int n;
+
+	if (!paths || !store_id || store_id[0] == '\0' || !store_path) {
+		set_err(err, err_cap, "invalid store record in database");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (strcmp(store_id, ".") == 0 || strcmp(store_id, "..") == 0 ||
+	    strchr(store_id, '/') != NULL || strstr(store_id, "..") != NULL) {
+		set_err(err, err_cap,
+			"refusing unsafe store_id '%s' from database", store_id);
+		ret = -EPERM;
+		goto out;
+	}
+
+	n = snprintf(expected, sizeof(expected), "%s/%s",
+		     paths->store_dir, store_id);
+	if (n < 0 || (size_t)n >= sizeof(expected)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	if (strcmp(store_path, expected) != 0) {
+		set_err(err, err_cap,
+			"refusing unsafe store_path '%s' for '%s' (expected '%s')",
+			store_path, store_id, expected);
+		ret = -EPERM;
+	}
+out:
+	return ret;
+}
+
+static int validate_staging_symlinks_walk(const char *root_dir,
+					  const char *rel_prefix,
+					  char *err, size_t err_cap)
+{
+	int ret = 0;
+	char cur_dir[PATH_MAX];
+	DIR *dir = NULL;
+	struct dirent *ent;
+	int n;
+
+	if (rel_prefix && rel_prefix[0] != '\0')
+		n = snprintf(cur_dir, sizeof(cur_dir), "%s/%s",
+			     root_dir, rel_prefix);
+	else
+		n = snprintf(cur_dir, sizeof(cur_dir), "%s", root_dir);
+	if (n < 0 || (size_t)n >= sizeof(cur_dir)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	dir = opendir(cur_dir);
+	if (!dir) {
+		ret = -errno;
+		set_err(err, err_cap, "opendir failed for '%s': %s",
+			cur_dir, strerror(-ret));
+		goto out;
+	}
+
+	for (;;) {
+		char full[PATH_MAX];
+		char rel[PATH_MAX];
+		struct stat st;
+
+		errno = 0;
+		ent = readdir(dir);
+		if (!ent) {
+			if (errno != 0) {
+				ret = -errno;
+				set_err(err, err_cap,
+					"readdir failed for '%s': %s",
+					cur_dir, strerror(-ret));
+			}
+			break;
+		}
+		if (strcmp(ent->d_name, ".") == 0 ||
+		    strcmp(ent->d_name, "..") == 0)
+			continue;
+
+		if (rel_prefix && rel_prefix[0] != '\0')
+			n = snprintf(rel, sizeof(rel), "%s/%s",
+				     rel_prefix, ent->d_name);
+		else
+			n = snprintf(rel, sizeof(rel), "%s", ent->d_name);
+		if (n < 0 || (size_t)n >= sizeof(rel)) {
+			ret = -ENAMETOOLONG;
+			break;
+		}
+
+		n = snprintf(full, sizeof(full), "%s/%s", cur_dir, ent->d_name);
+		if (n < 0 || (size_t)n >= sizeof(full)) {
+			ret = -ENAMETOOLONG;
+			break;
+		}
+
+		if (lstat(full, &st) < 0) {
+			ret = -errno;
+			set_err(err, err_cap, "lstat failed for '%s': %s",
+				full, strerror(-ret));
+			break;
+		}
+
+		if (S_ISLNK(st.st_mode)) {
+			ret = rime_fs_validate_contained_symlink(root_dir, rel,
+								 false,
+								 err, err_cap);
+			if (ret < 0)
+				break;
+		} else if (S_ISDIR(st.st_mode)) {
+			ret = validate_staging_symlinks_walk(root_dir, rel,
+							     err, err_cap);
+			if (ret < 0)
+				break;
+		}
+	}
+
+	closedir(dir);
+out:
+	return ret;
+}
+
 static int verify_staged_outputs(const char *staging_dir,
 				 const struct rime_str_list *bins,
 				 char *err, size_t err_cap)
 {
 	int ret = 0;
 	size_t i;
+	size_t j;
+
+	ret = validate_staging_symlinks_walk(staging_dir, "", err, err_cap);
+	if (ret < 0)
+		goto out;
 
 	for (i = 0; i < bins->count; i++) {
-		char full[PATH_MAX];
-		struct stat st;
+		const char *bname = path_basename(bins->items[i]);
+
+		for (j = 0; j < i; j++) {
+			if (strcmp(bname, path_basename(bins->items[j])) == 0) {
+				set_err(err, err_cap,
+					"duplicate output binary basename '%s'",
+					bname);
+				ret = -EINVAL;
+				goto out;
+			}
+		}
+
+		ret = rime_fs_validate_contained_symlink(staging_dir,
+							 bins->items[i], true,
+							 err, err_cap);
+		if (ret < 0)
+			goto out;
+	}
+out:
+	return ret;
+}
+
+struct bin_backup {
+	char link_path[PATH_MAX];
+	char backup_path[PATH_MAX];
+	bool had_existing;
+	bool active;
+};
+
+struct bin_backup_list {
+	struct bin_backup *items;
+	size_t count;
+	size_t cap;
+};
+
+static void bin_backup_list_free(struct bin_backup_list *list)
+{
+	free(list->items);
+	memset(list, 0, sizeof(*list));
+}
+
+static void bin_backup_list_commit(struct bin_backup_list *list)
+{
+	size_t i;
+
+	for (i = 0; i < list->count; i++) {
+		if (list->items[i].had_existing)
+			(void)unlink(list->items[i].backup_path);
+	}
+}
+
+static void bin_backup_list_rollback(struct bin_backup_list *list)
+{
+	size_t i;
+
+	for (i = list->count; i > 0; i--) {
+		struct bin_backup *b = &list->items[i - 1];
+
+		if (b->active)
+			(void)unlink(b->link_path);
+		if (b->had_existing)
+			(void)rename(b->backup_path, b->link_path);
+	}
+}
+
+static int bin_backup_list_move_aside(struct bin_backup_list *list,
+				      const char *bin_dir,
+				      const char *link_path,
+				      struct bin_backup **out_entry,
+				      char *err, size_t err_cap)
+{
+	static unsigned long bak_seq;
+	int ret = 0;
+	struct bin_backup *next;
+	struct bin_backup *b;
+	struct stat st;
+
+	if (list->count == list->cap) {
+		size_t new_cap = list->cap == 0 ? 8 : list->cap * 2;
+
+		next = realloc(list->items, new_cap * sizeof(*next));
+		if (!next) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		list->items = next;
+		list->cap = new_cap;
+	}
+
+	b = &list->items[list->count];
+	memset(b, 0, sizeof(*b));
+	if (strlen(link_path) >= sizeof(b->link_path)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+	strcpy(b->link_path, link_path);
+
+	if (lstat(link_path, &st) == 0) {
+		int attempt;
+		bool got_slot = false;
+
+		if (S_ISDIR(st.st_mode)) {
+			set_err(err, err_cap,
+				"bin path '%s' exists as a directory",
+				link_path);
+			ret = -EISDIR;
+			goto out;
+		}
+
+		for (attempt = 0; attempt < 32; attempt++) {
+			struct stat bst;
+			int n;
+
+			bak_seq++;
+			n = snprintf(b->backup_path, sizeof(b->backup_path),
+				     "%s/.rime-bak-%ld-%lu",
+				     bin_dir, (long)getpid(), bak_seq);
+			if (n < 0 || (size_t)n >= sizeof(b->backup_path)) {
+				ret = -ENAMETOOLONG;
+				goto out;
+			}
+			if (lstat(b->backup_path, &bst) < 0 && errno == ENOENT) {
+				got_slot = true;
+				break;
+			}
+		}
+		if (!got_slot) {
+			ret = -EEXIST;
+			goto out;
+		}
+
+		if (rename(link_path, b->backup_path) < 0) {
+			ret = -errno;
+			set_err(err, err_cap,
+				"failed backing up '%s': %s",
+				link_path, strerror(-ret));
+			goto out;
+		}
+		b->had_existing = true;
+	} else if (errno != ENOENT) {
+		ret = -errno;
+		set_err(err, err_cap, "lstat failed for '%s': %s",
+			link_path, strerror(-ret));
+		goto out;
+	}
+
+	list->count++;
+	if (out_entry)
+		*out_entry = b;
+out:
+	return ret;
+}
+
+static int install_bin_links_with_backup(const struct rime_paths *paths,
+					 const char *store_path,
+					 const struct rime_str_list *bins,
+					 struct bin_backup_list *backups,
+					 char *err, size_t err_cap)
+{
+	int ret = 0;
+	size_t i;
+
+	if (bins->count == 0)
+		goto out;
+
+	ret = rime_fs_mkdir_p(paths->bin_dir, 0755);
+	if (ret < 0) {
+		set_err(err, err_cap, "failed creating bin dir '%s': %s",
+			paths->bin_dir, strerror(-ret));
+		goto out;
+	}
+
+	for (i = 0; i < bins->count; i++) {
+		const char *rel = bins->items[i];
+		const char *bname = path_basename(rel);
+		char target[PATH_MAX];
+		char link_path[PATH_MAX];
+		struct bin_backup *entry = NULL;
 		int n;
 
-		n = snprintf(full, sizeof(full), "%s/%s",
-			     staging_dir, bins->items[i]);
-		if (n < 0 || (size_t)n >= sizeof(full)) {
+		n = snprintf(target, sizeof(target), "%s/%s", store_path, rel);
+		if (n < 0 || (size_t)n >= sizeof(target)) {
 			ret = -ENAMETOOLONG;
 			goto out;
 		}
-		if (stat(full, &st) < 0 || !S_ISREG(st.st_mode)) {
-			set_err(err, err_cap,
-				"declared output binary '%s' missing after build",
-				bins->items[i]);
-			ret = -ENOENT;
+		n = snprintf(link_path, sizeof(link_path), "%s/%s",
+			     paths->bin_dir, bname);
+		if (n < 0 || (size_t)n >= sizeof(link_path)) {
+			ret = -ENAMETOOLONG;
 			goto out;
+		}
+
+		ret = bin_backup_list_move_aside(backups, paths->bin_dir,
+						 link_path, &entry,
+						 err, err_cap);
+		if (ret < 0)
+			goto out;
+
+		ret = rime_fs_symlink_atomic(target, link_path);
+		if (ret < 0) {
+			set_err(err, err_cap, "failed to symlink '%s': %s",
+				link_path, strerror(-ret));
+			goto out;
+		}
+		entry->active = true;
+	}
+out:
+	return ret;
+}
+
+static bool path_in_any_superseded_store(const char *target,
+					 const struct rime_db_package *pkgs,
+					 size_t n_pkgs,
+					 const char *pkg_name,
+					 const char *new_store_id)
+{
+	size_t i;
+	bool match = false;
+
+	for (i = 0; i < n_pkgs; i++) {
+		size_t plen;
+
+		if (strcmp(pkgs[i].name, pkg_name) != 0 ||
+		    strcmp(pkgs[i].store_id, new_store_id) == 0)
+			continue;
+		plen = strlen(pkgs[i].store_path);
+		if (strncmp(target, pkgs[i].store_path, plen) == 0 &&
+		    (target[plen] == '/' || target[plen] == '\0')) {
+			match = true;
+			break;
+		}
+	}
+
+	return match;
+}
+
+static int backup_stale_superseded_bins(const char *bin_dir,
+					const struct rime_db_package *pkgs,
+					size_t n_pkgs,
+					const char *pkg_name,
+					const char *new_store_id,
+					struct bin_backup_list *backups,
+					char *err, size_t err_cap)
+{
+	int ret = 0;
+	DIR *dir = NULL;
+	struct dirent *ent;
+
+	if (!dir_exists(bin_dir))
+		goto out;
+
+	dir = opendir(bin_dir);
+	if (!dir) {
+		ret = -errno;
+		goto out;
+	}
+
+	for (;;) {
+		char link_path[PATH_MAX];
+		char target[PATH_MAX];
+		struct stat st;
+		ssize_t rlen;
+		int n;
+
+		errno = 0;
+		ent = readdir(dir);
+		if (!ent) {
+			if (errno != 0)
+				ret = -errno;
+			break;
+		}
+		if (strcmp(ent->d_name, ".") == 0 ||
+		    strcmp(ent->d_name, "..") == 0)
+			continue;
+
+		n = snprintf(link_path, sizeof(link_path), "%s/%s",
+			     bin_dir, ent->d_name);
+		if (n < 0 || (size_t)n >= sizeof(link_path))
+			continue;
+
+		if (lstat(link_path, &st) < 0 || !S_ISLNK(st.st_mode))
+			continue;
+
+		rlen = readlink(link_path, target, sizeof(target) - 1);
+		if (rlen <= 0)
+			continue;
+		target[rlen] = '\0';
+
+		if (path_in_any_superseded_store(target, pkgs, n_pkgs,
+						 pkg_name, new_store_id)) {
+			ret = bin_backup_list_move_aside(backups, bin_dir,
+							 link_path, NULL,
+							 err, err_cap);
+			if (ret < 0)
+				break;
+		}
+	}
+
+	closedir(dir);
+out:
+	return ret;
+}
+
+static int strip_overwritten_bins_json(const char *old_json,
+				       const struct rime_str_list *new_bins,
+				       char **out_json,
+				       bool *out_changed)
+{
+	int ret = 0;
+	yyjson_doc *doc = NULL;
+	yyjson_mut_doc *mdoc = NULL;
+	yyjson_mut_val *marr;
+	yyjson_val *root;
+	size_t idx;
+	size_t max;
+	yyjson_val *val;
+	bool changed = false;
+	char *str = NULL;
+
+	*out_json = NULL;
+	*out_changed = false;
+
+	if (!old_json || old_json[0] == '\0' || new_bins->count == 0)
+		goto out;
+
+	doc = yyjson_read(old_json, strlen(old_json), 0);
+	if (!doc)
+		goto out;
+
+	mdoc = yyjson_mut_doc_new(NULL);
+	if (!mdoc) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	marr = yyjson_mut_arr(mdoc);
+	if (!marr) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	yyjson_mut_doc_set_root(mdoc, marr);
+
+	root = yyjson_doc_get_root(doc);
+	yyjson_arr_foreach(root, idx, max, val) {
+		const char *s = yyjson_get_str(val);
+		bool drop = false;
+		size_t i;
+
+		if (!s)
+			continue;
+		for (i = 0; i < new_bins->count; i++) {
+			if (strcmp(s, path_basename(new_bins->items[i])) == 0) {
+				drop = true;
+				break;
+			}
+		}
+		if (drop) {
+			changed = true;
+		} else if (!yyjson_mut_arr_add_strcpy(mdoc, marr, s)) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+	}
+
+	if (changed) {
+		str = yyjson_mut_write(mdoc, 0, NULL);
+		if (!str) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		*out_json = str;
+		*out_changed = true;
+	}
+
+out_free:
+	yyjson_mut_doc_free(mdoc);
+	yyjson_doc_free(doc);
+out:
+	return ret;
+}
+
+static int update_superseded_pkgs_in_tx(struct rime_db *db,
+					const struct rime_db_package *cur_pkgs,
+					size_t n_cur,
+					const char *pkg_name,
+					const char *new_store_id,
+					bool is_root,
+					const struct rime_str_list *new_bins,
+					char *err, size_t err_cap)
+{
+	int ret = 0;
+	size_t i;
+
+	for (i = 0; i < n_cur; i++) {
+		if (strcmp(cur_pkgs[i].name, pkg_name) != 0 ||
+		    strcmp(cur_pkgs[i].store_id, new_store_id) == 0)
+			continue;
+
+		if (is_root) {
+			if (cur_pkgs[i].installed_on_request) {
+				ret = rime_db_set_installed_on_request(
+					db, cur_pkgs[i].store_id, false);
+				if (ret < 0) {
+					set_err(err, err_cap,
+						"failed clearing requested flag on '%s': %s",
+						cur_pkgs[i].store_id,
+						strerror(-ret));
+					goto out;
+				}
+			}
+			if (cur_pkgs[i].exposed_bins_json &&
+			    strcmp(cur_pkgs[i].exposed_bins_json, "[]") != 0) {
+				ret = rime_db_update_package_bins(
+					db, cur_pkgs[i].store_id, "[]");
+				if (ret < 0) {
+					set_err(err, err_cap,
+						"failed clearing bin ownership on '%s': %s",
+						cur_pkgs[i].store_id,
+						strerror(-ret));
+					goto out;
+				}
+			}
+		} else {
+			char *updated_json = NULL;
+			bool changed = false;
+
+			ret = strip_overwritten_bins_json(
+				cur_pkgs[i].exposed_bins_json, new_bins,
+				&updated_json, &changed);
+			if (ret < 0)
+				goto out;
+			if (changed) {
+				ret = rime_db_update_package_bins(
+					db, cur_pkgs[i].store_id, updated_json);
+				free(updated_json);
+				if (ret < 0) {
+					set_err(err, err_cap,
+						"failed updating bin ownership on '%s': %s",
+						cur_pkgs[i].store_id,
+						strerror(-ret));
+					goto out;
+				}
+			}
 		}
 	}
 out:
@@ -571,9 +1140,10 @@ static int install_one_node_do(struct rime_db *db,
 	bool moved_old_to_backup = false;
 	bool db_existing = false;
 	struct rime_db_package old_pkg = { 0 };
+	struct rime_db_package *cur_pkgs = NULL;
+	size_t n_cur_pkgs = 0;
 	struct rime_macho_audit audit = { 0 };
-	char **created_links = NULL;
-	size_t n_created_links = 0;
+	struct bin_backup_list bin_backups = { 0 };
 	char *bins_json = NULL;
 	struct rime_build_opts bopts = { 0 };
 	size_t i;
@@ -584,17 +1154,85 @@ static int install_one_node_do(struct rime_db *db,
 	if (ret < 0)
 		goto out;
 
+	ret = rime_db_list_packages(db, &cur_pkgs, &n_cur_pkgs);
+	if (ret < 0)
+		goto out_free_old;
+
 	if (db_existing && dir_exists(node->id.store_path) &&
 	    (!node->is_root || !force)) {
-		if (node->is_root && !old_pkg.installed_on_request) {
-			ret = rime_db_begin(db);
-			if (ret == 0) {
+		if (node->is_root) {
+			bool need_transfer = !old_pkg.installed_on_request;
+
+			for (i = 0; i < n_cur_pkgs && !need_transfer; i++) {
+				if (strcmp(cur_pkgs[i].name,
+					   rec->package.name) == 0 &&
+				    strcmp(cur_pkgs[i].store_id,
+					   node->id.store_id) != 0 &&
+				    (cur_pkgs[i].installed_on_request ||
+				     (cur_pkgs[i].exposed_bins_json &&
+				      strcmp(cur_pkgs[i].exposed_bins_json,
+					     "[]") != 0))) {
+					need_transfer = true;
+				}
+			}
+
+			if (need_transfer) {
+				ret = check_bin_conflicts(db, paths, rec, force,
+							  err, err_cap);
+				if (ret < 0)
+					goto out_free_old;
+
+				ret = build_exposed_bins_json(
+					&rec->u.cli.outputs.bins, &bins_json);
+				if (ret < 0) {
+					set_err(err, err_cap, "out of memory");
+					goto out_free_old;
+				}
+
+				ret = install_bin_links_with_backup(
+					paths, node->id.store_path,
+					&rec->u.cli.outputs.bins,
+					&bin_backups, err, err_cap);
+				if (ret < 0) {
+					bin_backup_list_rollback(&bin_backups);
+					goto out_free_old;
+				}
+
+				ret = backup_stale_superseded_bins(
+					paths->bin_dir, cur_pkgs, n_cur_pkgs,
+					rec->package.name, node->id.store_id,
+					&bin_backups, err, err_cap);
+				if (ret < 0) {
+					bin_backup_list_rollback(&bin_backups);
+					goto out_free_old;
+				}
+
+				ret = rime_db_begin(db);
+				if (ret < 0) {
+					bin_backup_list_rollback(&bin_backups);
+					goto out_free_old;
+				}
 				ret = rime_db_set_installed_on_request(
 					db, node->id.store_id, true);
 				if (ret == 0)
+					ret = rime_db_update_package_bins(
+						db, node->id.store_id,
+						bins_json);
+				if (ret == 0)
+					ret = update_superseded_pkgs_in_tx(
+						db, cur_pkgs, n_cur_pkgs,
+						rec->package.name,
+						node->id.store_id, true,
+						&rec->u.cli.outputs.bins,
+						err, err_cap);
+				if (ret == 0)
 					ret = rime_db_commit(db);
-				else
+				if (ret < 0) {
 					(void)rime_db_rollback(db);
+					bin_backup_list_rollback(&bin_backups);
+					goto out_free_old;
+				}
+				bin_backup_list_commit(&bin_backups);
 			}
 		}
 		node->already_installed = true;
@@ -766,38 +1404,19 @@ static int install_one_node_do(struct rime_db *db,
 	staging_created = false;
 	moved_to_store = true;
 
-	if (rec->u.cli.outputs.bins.count > 0) {
-		created_links = calloc(rec->u.cli.outputs.bins.count,
-				       sizeof(*created_links));
-		if (!created_links) {
-			ret = -ENOMEM;
+	ret = install_bin_links_with_backup(paths, node->id.store_path,
+					    &rec->u.cli.outputs.bins,
+					    &bin_backups, err, err_cap);
+	if (ret < 0)
+		goto out_rollback_store;
+
+	if (node->is_root) {
+		ret = backup_stale_superseded_bins(
+			paths->bin_dir, cur_pkgs, n_cur_pkgs,
+			rec->package.name, node->id.store_id,
+			&bin_backups, err, err_cap);
+		if (ret < 0)
 			goto out_rollback_store;
-		}
-		for (i = 0; i < rec->u.cli.outputs.bins.count; i++) {
-			const char *rel = rec->u.cli.outputs.bins.items[i];
-			const char *bname = path_basename(rel);
-			char target[PATH_MAX];
-			char link_path[PATH_MAX];
-
-			snprintf(target, sizeof(target), "%s/%s",
-				 node->id.store_path, rel);
-			snprintf(link_path, sizeof(link_path), "%s/%s",
-				 paths->bin_dir, bname);
-
-			ret = rime_fs_symlink_atomic(target, link_path);
-			if (ret < 0) {
-				set_err(err, err_cap,
-					"failed to symlink '%s': %s",
-					link_path, strerror(-ret));
-				goto out_rollback_store;
-			}
-			created_links[n_created_links] = strdup(link_path);
-			if (!created_links[n_created_links]) {
-				ret = -ENOMEM;
-				goto out_rollback_store;
-			}
-			n_created_links++;
-		}
 	}
 
 	{
@@ -844,6 +1463,14 @@ static int install_one_node_do(struct rime_db *db,
 				strerror(-ret));
 			goto out_rollback_store;
 		}
+		ret = update_superseded_pkgs_in_tx(
+			db, cur_pkgs, n_cur_pkgs, rec->package.name,
+			node->id.store_id, node->is_root,
+			&rec->u.cli.outputs.bins, err, err_cap);
+		if (ret < 0) {
+			(void)rime_db_rollback(db);
+			goto out_rollback_store;
+		}
 		ret = rime_db_commit(db);
 		if (ret < 0) {
 			(void)rime_db_rollback(db);
@@ -853,13 +1480,13 @@ static int install_one_node_do(struct rime_db *db,
 		}
 	}
 
+	bin_backup_list_commit(&bin_backups);
 	if (moved_old_to_backup)
 		(void)rime_fs_rm_rf(backup_dir);
 	goto out_cleanup;
 
 out_rollback_store:
-	for (i = 0; i < n_created_links; i++)
-		(void)unlink(created_links[i]);
+	bin_backup_list_rollback(&bin_backups);
 	if (moved_to_store)
 		(void)rime_fs_rm_rf(node->id.store_path);
 out_restore_backup:
@@ -868,12 +1495,11 @@ out_restore_backup:
 out_cleanup:
 	if (staging_created)
 		(void)rime_fs_rm_rf(staging_dir);
-	for (i = 0; i < n_created_links; i++)
-		free(created_links[i]);
-	free(created_links);
-	free(bins_json);
 	rime_macho_audit_free(&audit);
 out_free_old:
+	bin_backup_list_free(&bin_backups);
+	free(bins_json);
+	rime_db_package_list_free(cur_pkgs, n_cur_pkgs);
 	rime_db_package_free(&old_pkg);
 	free(dyn_targets);
 	free(db_deps);
@@ -1203,26 +1829,36 @@ int rime_store_remove_pkg(const struct rime_paths *paths,
 		}
 	}
 
-	ret = remove_bin_symlinks_for_store(paths->bin_dir, pkg.store_path);
-	if (ret < 0) {
-		set_err(err, err_cap, "failed removing bin symlinks: %s",
-			strerror(-ret));
-		goto out_free;
-	}
-
-	ret = rime_db_begin(db);
+	ret = validate_db_store_entry(paths, pkg.store_id, pkg.store_path,
+				      err, err_cap);
 	if (ret < 0)
 		goto out_free;
 
+	ret = rime_db_begin(db);
+	if (ret < 0) {
+		set_err(err, err_cap, "db begin failed: %s", strerror(-ret));
+		goto out_free;
+	}
+
 	ret = rime_db_delete_package(db, pkg.store_id);
 	if (ret < 0) {
+		set_err(err, err_cap, "db delete failed: %s", strerror(-ret));
 		(void)rime_db_rollback(db);
 		goto out_free;
 	}
 
 	ret = rime_db_commit(db);
 	if (ret < 0) {
+		set_err(err, err_cap, "db commit failed: %s", strerror(-ret));
 		(void)rime_db_rollback(db);
+		goto out_free;
+	}
+
+	ret = remove_bin_symlinks_for_store(paths->bin_dir, pkg.store_path);
+	if (ret < 0) {
+		set_err(err, err_cap,
+			"removed DB row but failed removing bin symlinks: %s",
+			strerror(-ret));
 		goto out_free;
 	}
 
@@ -1355,6 +1991,16 @@ int rime_store_gc(const struct rime_paths *paths,
 
 	if (out->kept_count == n_pkgs)
 		goto out_free;
+
+	for (i = 0; i < n_pkgs; i++) {
+		if (reachable[i])
+			continue;
+		ret = validate_db_store_entry(paths, pkgs[i].store_id,
+					      pkgs[i].store_path,
+					      err, err_cap);
+		if (ret < 0)
+			goto out_free;
+	}
 
 	out->removed_ids = calloc(n_pkgs - out->kept_count,
 				  sizeof(*out->removed_ids));

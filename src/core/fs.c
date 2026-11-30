@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -510,6 +511,223 @@ out_unlink:
 	if (fd >= 0)
 		close(fd);
 	(void)unlink(tmp_path);
+out:
+	return ret;
+}
+
+static void set_fs_err(char *err, size_t err_cap, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (err && err_cap > 0) {
+		va_start(ap, fmt);
+		vsnprintf(err, err_cap, fmt, ap);
+		va_end(ap);
+	}
+}
+
+int rime_fs_validate_contained_symlink(const char *root_dir,
+				       const char *rel_path,
+				       bool require_reg_target,
+				       char *err, size_t err_cap)
+{
+	int ret = 0;
+	char rem[PATH_MAX * 2];
+	char next_rem[PATH_MAX * 2];
+	char cur_rel[PATH_MAX];
+	size_t seg_starts[128];
+	size_t depth = 0;
+	size_t cur_len = 0;
+	size_t pos = 0;
+	int hops = 0;
+	int n;
+
+	if (!root_dir || root_dir[0] == '\0' || !rel_path || rel_path[0] == '\0') {
+		set_fs_err(err, err_cap, "invalid path for containment check");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (rel_path[0] == '/') {
+		set_fs_err(err, err_cap,
+			   "relative path must not be absolute: '%s'", rel_path);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (strlen(rel_path) >= sizeof(rem)) {
+		set_fs_err(err, err_cap, "path too long: '%s'", rel_path);
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	strcpy(rem, rel_path);
+	cur_rel[0] = '\0';
+
+	while (rem[pos] != '\0') {
+		const char *seg;
+		size_t seg_len;
+		char check_path[PATH_MAX];
+		struct stat st;
+
+		while (rem[pos] == '/')
+			pos++;
+		if (rem[pos] == '\0')
+			break;
+
+		seg = rem + pos;
+		seg_len = 0;
+		while (seg[seg_len] != '\0' && seg[seg_len] != '/')
+			seg_len++;
+		pos += seg_len;
+
+		if (seg_len == 1 && seg[0] == '.')
+			continue;
+
+		if (seg_len == 2 && seg[0] == '.' && seg[1] == '.') {
+			if (depth == 0) {
+				set_fs_err(err, err_cap,
+					   "symlink '%s' escapes package root",
+					   rel_path);
+				ret = -EPERM;
+				goto out;
+			}
+			depth--;
+			cur_len = seg_starts[depth];
+			cur_rel[cur_len] = '\0';
+			continue;
+		}
+
+		if (depth >= 128) {
+			set_fs_err(err, err_cap,
+				   "path depth exceeded for '%s'", rel_path);
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+
+		seg_starts[depth] = cur_len;
+		if (cur_len == 0) {
+			if (seg_len >= sizeof(cur_rel)) {
+				ret = -ENAMETOOLONG;
+				goto out;
+			}
+			memcpy(cur_rel, seg, seg_len);
+			cur_len = seg_len;
+		} else {
+			if (cur_len + 1 + seg_len >= sizeof(cur_rel)) {
+				ret = -ENAMETOOLONG;
+				goto out;
+			}
+			cur_rel[cur_len] = '/';
+			memcpy(cur_rel + cur_len + 1, seg, seg_len);
+			cur_len += 1 + seg_len;
+		}
+		cur_rel[cur_len] = '\0';
+		depth++;
+
+		n = snprintf(check_path, sizeof(check_path), "%s/%s",
+			     root_dir, cur_rel);
+		if (n < 0 || (size_t)n >= sizeof(check_path)) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+
+		if (lstat(check_path, &st) == 0) {
+			if (S_ISLNK(st.st_mode)) {
+				char target[PATH_MAX];
+				ssize_t rlen;
+				const char *rest;
+
+				hops++;
+				if (hops > 40) {
+					set_fs_err(err, err_cap,
+						   "symlink loop resolving '%s'",
+						   rel_path);
+					ret = -ELOOP;
+					goto out;
+				}
+
+				rlen = readlink(check_path, target,
+						sizeof(target) - 1);
+				if (rlen <= 0) {
+					ret = rlen < 0 ? -errno : -EPERM;
+					set_fs_err(err, err_cap,
+						   "failed reading symlink '%s': %s",
+						   cur_rel, strerror(-ret));
+					goto out;
+				}
+				target[rlen] = '\0';
+
+				if (target[0] == '/') {
+					set_fs_err(err, err_cap,
+						   "disallowed absolute symlink '%s' -> '%s'",
+						   cur_rel, target);
+					ret = -EPERM;
+					goto out;
+				}
+
+				depth--;
+				cur_len = seg_starts[depth];
+				cur_rel[cur_len] = '\0';
+
+				rest = rem + pos;
+				while (*rest == '/')
+					rest++;
+				if (*rest != '\0')
+					n = snprintf(next_rem, sizeof(next_rem),
+						     "%s/%s", target, rest);
+				else
+					n = snprintf(next_rem, sizeof(next_rem),
+						     "%s", target);
+				if (n < 0 || (size_t)n >= sizeof(next_rem)) {
+					ret = -ENAMETOOLONG;
+					goto out;
+				}
+				strcpy(rem, next_rem);
+				pos = 0;
+			}
+		} else if (errno != ENOENT && errno != ENOTDIR) {
+			ret = -errno;
+			set_fs_err(err, err_cap, "lstat failed for '%s': %s",
+				   check_path, strerror(-ret));
+			goto out;
+		}
+	}
+
+	if (require_reg_target) {
+		char final_path[PATH_MAX];
+		struct stat fst;
+
+		if (depth == 0) {
+			set_fs_err(err, err_cap,
+				   "declared output binary '%s' resolves to package root directory",
+				   rel_path);
+			ret = -EINVAL;
+			goto out;
+		}
+
+		n = snprintf(final_path, sizeof(final_path), "%s/%s",
+			     root_dir, cur_rel);
+		if (n < 0 || (size_t)n >= sizeof(final_path)) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+
+		if (lstat(final_path, &fst) < 0) {
+			ret = -errno;
+			set_fs_err(err, err_cap,
+				   "declared output binary '%s' missing or dangling",
+				   rel_path);
+			goto out;
+		}
+		if (!S_ISREG(fst.st_mode)) {
+			set_fs_err(err, err_cap,
+				   "declared output binary '%s' does not resolve to a regular file",
+				   rel_path);
+			ret = -EINVAL;
+			goto out;
+		}
+	}
 out:
 	return ret;
 }

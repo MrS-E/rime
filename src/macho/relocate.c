@@ -1,4 +1,5 @@
 #include "macho/relocate.h"
+#include "core/fs.h"
 #include "core/proc.h"
 #include "macho/macho.h"
 
@@ -328,8 +329,14 @@ static int collect_machos_walk(const char *root_dir, const char *rel_prefix,
 			break;
 		}
 
-		if (S_ISLNK(st.st_mode))
+		if (S_ISLNK(st.st_mode)) {
+			ret = rime_fs_validate_contained_symlink(root_dir, rel,
+								 false,
+								 err, err_cap);
+			if (ret < 0)
+				break;
 			continue;
+		}
 
 		if (S_ISDIR(st.st_mode)) {
 			ret = collect_machos_walk(root_dir, rel, final_dir,

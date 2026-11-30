@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <mach/machine.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1238,6 +1239,922 @@ out:
 	return ret;
 }
 
+static int exec_sqlite_sql(const char *db_path, const char *sql)
+{
+	int ret = 0;
+	sqlite3 *conn = NULL;
+	char *errmsg = NULL;
+	int rc;
+
+	if (sqlite3_open(db_path, &conn) != SQLITE_OK) {
+		ret = -EIO;
+		goto out;
+	}
+
+	rc = sqlite3_exec(conn, sql, NULL, NULL, &errmsg);
+	if (rc != SQLITE_OK) {
+		fprintf(stderr, "sqlite3_exec failed: %s\n",
+			errmsg ? errmsg : "unknown");
+		ret = -EIO;
+	}
+	sqlite3_free(errmsg);
+out:
+	if (conn)
+		sqlite3_close(conn);
+	return ret;
+}
+
+static int test_staged_symlink_escape_rejection(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char store_dir[PATH_MAX];
+	char src_root[PATH_MAX];
+	char tar_dir[PATH_MAX];
+	char rec_dir[PATH_MAX];
+	char outside_file[PATH_MAX];
+	char p[PATH_MAX];
+	char tgz[PATH_MAX];
+	char sha[RIME_SHA256_HEX_LEN + 1];
+	char toml[4096];
+	struct rime_proc_result res = { 0 };
+	struct stat st;
+	size_t n_staging = 0;
+
+	snprintf(user_root, sizeof(user_root), "%s/sym-user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/sym-global", tmp_root);
+	snprintf(store_dir, sizeof(store_dir), "%s/store", user_root);
+	snprintf(src_root, sizeof(src_root), "%s/sym-src", tmp_root);
+	snprintf(tar_dir, sizeof(tar_dir), "%s/sym-tar", tmp_root);
+	snprintf(rec_dir, sizeof(rec_dir), "%s/sym-rec", tmp_root);
+	snprintf(outside_file, sizeof(outside_file), "%s/outside-target.sh",
+		 tmp_root);
+
+	CHECK(rime_fs_mkdir_p(user_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(global_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(src_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(tar_dir, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(rec_dir, 0755) == 0);
+	CHECK(write_text_file(outside_file, "#!/bin/sh\necho outside\n", 0755) == 0);
+
+	/* Dummy tarball shared by custom-install symlink tests */
+	snprintf(p, sizeof(p), "%s/symtest-1.0", src_root);
+	CHECK(rime_fs_mkdir_p(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/symtest-1.0/README", src_root);
+	CHECK(write_text_file(p, "ok\n", 0644) == 0);
+	snprintf(tgz, sizeof(tgz), "%s/symtest-1.0.tar.gz", tar_dir);
+	CHECK(make_tar_gz(src_root, "symtest-1.0", tgz, sha) == 0);
+
+	/* Case A: declared bin is an absolute symlink -> /bin/ls */
+	snprintf(p, sizeof(p), "%s/abs.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"symabs\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin && /bin/ln -s /bin/ls $RIME_PREFIX/bin/evilabs\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/evilabs\"]\n",
+		 tgz, sha);
+	CHECK(write_text_file(p, toml, 0644) == 0);
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	snprintf(p, sizeof(p), "%s/bin/evilabs", user_root);
+	CHECK(lstat(p, &st) < 0 && errno == ENOENT);
+	CHECK(count_staging_dirs(store_dir, &n_staging) == 0 && n_staging == 0);
+
+	/* Case B: declared bin escapes via .. to an outside file */
+	snprintf(p, sizeof(p), "%s/dotdot.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"symdot\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin && /bin/ln -s ../../../../../../outside-target.sh $RIME_PREFIX/bin/evildot\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/evildot\"]\n",
+		 tgz, sha);
+	CHECK(write_text_file(p, toml, 0644) == 0);
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(count_staging_dirs(store_dir, &n_staging) == 0 && n_staging == 0);
+
+	/* Case C: non-bin dangling symlink escaping via .. */
+	snprintf(p, sizeof(p), "%s/dangling_esc.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"symdangesc\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/share && /bin/ln -s ../../nonexistent/escape $RIME_PREFIX/share/bad\"\n",
+		 tgz, sha);
+	CHECK(write_text_file(p, toml, 0644) == 0);
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(count_staging_dirs(store_dir, &n_staging) == 0 && n_staging == 0);
+
+	/* Case D: declared bin is an internal dangling symlink */
+	snprintf(p, sizeof(p), "%s/dangling_bin.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"symdangbin\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin && /bin/ln -s missing_target $RIME_PREFIX/bin/dangling\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/dangling\"]\n",
+		 tgz, sha);
+	CHECK(write_text_file(p, toml, 0644) == 0);
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+
+	/* Case E: valid intra-package relative symlink bin -> ../libexec/tool */
+	snprintf(p, sizeof(p), "%s/valid_rel.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"symvalid\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin $RIME_PREFIX/libexec && printf '#!/bin/sh\\necho sym_valid_ok\\n' > $RIME_PREFIX/libexec/realtool && /bin/chmod 0755 $RIME_PREFIX/libexec/realtool && /bin/ln -s ../libexec/realtool $RIME_PREFIX/bin/goodtool\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/goodtool\"]\n",
+		 tgz, sha);
+	CHECK(write_text_file(p, toml, 0644) == 0);
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	snprintf(p, sizeof(p), "%s/bin/goodtool", user_root);
+	{
+		const char *const argv[] = { p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		CHECK(strcmp(res.stdout_buf, "sym_valid_ok\n") == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "verify", NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+
+out:
+	rime_proc_result_free(&res);
+	return ret;
+}
+
+static int test_db_store_path_containment_in_gc_and_remove(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char victim_dir[PATH_MAX];
+	char victim_file[PATH_MAX];
+	char db_path[PATH_MAX];
+	char src_root[PATH_MAX];
+	char tar_dir[PATH_MAX];
+	char rec_path[PATH_MAX];
+	char p[PATH_MAX];
+	char tgz[PATH_MAX];
+	char sha[RIME_SHA256_HEX_LEN + 1];
+	char toml[4096];
+	char sql[4096];
+	struct rime_proc_result res = { 0 };
+	struct stat st;
+	struct rime_db *db = NULL;
+	bool found = false;
+	struct rime_db_package pkg = { 0 };
+
+	snprintf(user_root, sizeof(user_root), "%s/sec-user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/sec-global", tmp_root);
+	snprintf(victim_dir, sizeof(victim_dir), "%s/victim-dir", tmp_root);
+	snprintf(victim_file, sizeof(victim_file), "%s/keep.txt", victim_dir);
+	snprintf(db_path, sizeof(db_path), "%s/var/rime.sqlite", user_root);
+	snprintf(src_root, sizeof(src_root), "%s/sec-src", tmp_root);
+	snprintf(tar_dir, sizeof(tar_dir), "%s/sec-tar", tmp_root);
+
+	CHECK(rime_fs_mkdir_p(user_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(global_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(victim_dir, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(src_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(tar_dir, 0755) == 0);
+	CHECK(write_text_file(victim_file, "do_not_delete\n", 0644) == 0);
+
+	snprintf(p, sizeof(p), "%s/safe-1.0", src_root);
+	CHECK(rime_fs_mkdir_p(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/safe-1.0/README", src_root);
+	CHECK(write_text_file(p, "safe\n", 0644) == 0);
+	snprintf(tgz, sizeof(tgz), "%s/safe-1.0.tar.gz", tar_dir);
+	CHECK(make_tar_gz(src_root, "safe-1.0", tgz, sha) == 0);
+
+	snprintf(rec_path, sizeof(rec_path), "%s/safe.toml", tmp_root);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"safepkg\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/share && /bin/cp README $RIME_PREFIX/share/README\"\n",
+		 tgz, sha);
+	CHECK(write_text_file(rec_path, toml, 0644) == 0);
+
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", rec_path, NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+
+	/* Inject malicious row pointing outside active store */
+	snprintf(sql, sizeof(sql),
+		 "INSERT INTO packages "
+		 "(store_id, name, upstream_version, revision, arch, macos_sdk, "
+		 "input_hash, store_path, src_url, src_sha256, "
+		 "installed_on_request, exposed_bins_json, installed_at) "
+		 "VALUES ('evil-1.0-deadbeef-arm64', 'evil', '1.0', 1, 'arm64', "
+		 "'15.0', 'deadbeef', '%s', 'file://x', '0', 0, '[]', 1);",
+		 victim_dir);
+	CHECK(exec_sqlite_sql(db_path, sql) == 0);
+
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "gc", NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(lstat(victim_file, &st) == 0);
+
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "evil-1.0-deadbeef-arm64", NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(lstat(victim_file, &st) == 0);
+
+	/* Also verify store_id containing '..' / '/' is rejected even if store_path matches concat */
+	snprintf(sql, sizeof(sql),
+		 "UPDATE packages SET store_id = '../victim-dir', "
+		 "store_path = '%s/store/../victim-dir' "
+		 "WHERE store_id = 'evil-1.0-deadbeef-arm64';",
+		 user_root);
+	CHECK(exec_sqlite_sql(db_path, sql) == 0);
+
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "gc", NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(lstat(victim_file, &st) == 0);
+
+	CHECK(rime_db_open(&db, db_path, true) == 0);
+	CHECK(rime_db_get_package(db, "../victim-dir", &pkg, &found) == 0);
+	CHECK(found == true);
+	rime_db_package_free(&pkg);
+	rime_db_close(db);
+	db = NULL;
+
+out:
+	rime_db_package_free(&pkg);
+	rime_db_close(db);
+	rime_proc_result_free(&res);
+	return ret;
+}
+
+static int test_upgrade_transfers_ownership_and_gc(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char src_root[PATH_MAX];
+	char tar_dir[PATH_MAX];
+	char rec_dir[PATH_MAX];
+	char db_path[PATH_MAX];
+	char p[PATH_MAX];
+	char tgz_v1[PATH_MAX];
+	char tgz_v2[PATH_MAX];
+	char tgz_cons[PATH_MAX];
+	char sha_v1[RIME_SHA256_HEX_LEN + 1];
+	char sha_v2[RIME_SHA256_HEX_LEN + 1];
+	char sha_cons[RIME_SHA256_HEX_LEN + 1];
+	char rec_v1[PATH_MAX];
+	char rec_v2[PATH_MAX];
+	char rec_cons[PATH_MAX];
+	char toml[4096];
+	struct rime_proc_result res = { 0 };
+	struct rime_db *db = NULL;
+	struct rime_db_package *pkgs = NULL;
+	size_t n_pkgs = 0;
+	char v1_id[256] = { 0 };
+	char v2_id[256] = { 0 };
+	size_t i;
+	struct stat st;
+	yyjson_doc *doc = NULL;
+
+	snprintf(user_root, sizeof(user_root), "%s/upg-user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/upg-global", tmp_root);
+	snprintf(src_root, sizeof(src_root), "%s/upg-src", tmp_root);
+	snprintf(tar_dir, sizeof(tar_dir), "%s/upg-tar", tmp_root);
+	snprintf(rec_dir, sizeof(rec_dir), "%s/upg-rec", tmp_root);
+	snprintf(db_path, sizeof(db_path), "%s/var/rime.sqlite", user_root);
+
+	CHECK(rime_fs_mkdir_p(user_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(global_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(src_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(tar_dir, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(rec_dir, 0755) == 0);
+
+	/* libup v1: libup.dylib + bin/upcli + bin/upold */
+	snprintf(p, sizeof(p), "%s/libup-1.0", src_root);
+	CHECK(rime_fs_mkdir_p(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/libup-1.0/up.h", src_root);
+	CHECK(write_text_file(p, "int up_ver(void);\n", 0644) == 0);
+	snprintf(p, sizeof(p), "%s/libup-1.0/up.c", src_root);
+	CHECK(write_text_file(p, "int up_ver(void) { return 1; }\n", 0644) == 0);
+	snprintf(p, sizeof(p), "%s/libup-1.0/cli.c", src_root);
+	CHECK(write_text_file(
+		p,
+		"#include <stdio.h>\n"
+		"#include \"up.h\"\n"
+		"int main(void) { printf(\"up=%d\\n\", up_ver()); return 0; }\n",
+		0644) == 0);
+	snprintf(p, sizeof(p), "%s/libup-1.0/Makefile", src_root);
+	CHECK(write_text_file(
+		p,
+		"all:\n"
+		"\tclang -fPIC -dynamiclib up.c -Wl,-install_name,@rpath/libup.dylib -Wl,-headerpad_max_install_names -o libup.dylib\n"
+		"\tclang cli.c -L. -lup -Wl,-rpath,@loader_path/../lib -Wl,-headerpad_max_install_names -o upcli\n"
+		"install:\n"
+		"\tmkdir -p $(PREFIX)/lib $(PREFIX)/include $(PREFIX)/bin\n"
+		"\tcp libup.dylib $(PREFIX)/lib/\n"
+		"\tcp up.h $(PREFIX)/include/\n"
+		"\tcp upcli $(PREFIX)/bin/upcli\n"
+		"\tcp upcli $(PREFIX)/bin/upold\n",
+		0644) == 0);
+	snprintf(tgz_v1, sizeof(tgz_v1), "%s/libup-1.0.tar.gz", tar_dir);
+	CHECK(make_tar_gz(src_root, "libup-1.0", tgz_v1, sha_v1) == 0);
+
+	snprintf(rec_v1, sizeof(rec_v1), "%s/libup.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"libup\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"make\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/upcli\", \"bin/upold\"]\n",
+		 tgz_v1, sha_v1);
+	CHECK(write_text_file(rec_v1, toml, 0644) == 0);
+
+	/* consumer dynamically linked against libup v1 */
+	snprintf(p, sizeof(p), "%s/upcons-1.0", src_root);
+	CHECK(rime_fs_mkdir_p(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/upcons-1.0/main.c", src_root);
+	CHECK(write_text_file(
+		p,
+		"#include <stdio.h>\n"
+		"#include <up.h>\n"
+		"int main(void) { printf(\"cons=%d\\n\", up_ver()); return 0; }\n",
+		0644) == 0);
+	snprintf(p, sizeof(p), "%s/upcons-1.0/Makefile", src_root);
+	CHECK(write_text_file(
+		p,
+		"all:\n"
+		"\tclang $(CPPFLAGS) main.c -L$(RIME_DEPS_LIBUP)/lib -lup -Wl,-headerpad_max_install_names -o upcons\n"
+		"install:\n"
+		"\tmkdir -p $(PREFIX)/bin\n"
+		"\tcp upcons $(PREFIX)/bin/upcons\n",
+		0644) == 0);
+	snprintf(tgz_cons, sizeof(tgz_cons), "%s/upcons-1.0.tar.gz", tar_dir);
+	CHECK(make_tar_gz(src_root, "upcons-1.0", tgz_cons, sha_cons) == 0);
+
+	snprintf(rec_cons, sizeof(rec_cons), "%s/upcons.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"upcons\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[deps]\n"
+		 "dynamic = [\"libup\"]\n\n"
+		 "[build]\n"
+		 "preset = \"make\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/upcons\"]\n",
+		 tgz_cons, sha_cons);
+	CHECK(write_text_file(rec_cons, toml, 0644) == 0);
+
+	/* Install libup v1 explicitly, then upcons */
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", rec_v1, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", rec_cons, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+
+	/* Create libup v2 (revision 2 / version 2.0.0, dropping bin/upold) */
+	snprintf(p, sizeof(p), "%s/libup-2.0", src_root);
+	CHECK(rime_fs_mkdir_p(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/libup-2.0/up.h", src_root);
+	CHECK(write_text_file(p, "int up_ver(void);\n", 0644) == 0);
+	snprintf(p, sizeof(p), "%s/libup-2.0/up.c", src_root);
+	CHECK(write_text_file(p, "int up_ver(void) { return 2; }\n", 0644) == 0);
+	snprintf(p, sizeof(p), "%s/libup-2.0/cli.c", src_root);
+	CHECK(write_text_file(
+		p,
+		"#include <stdio.h>\n"
+		"#include \"up.h\"\n"
+		"int main(void) { printf(\"up=%d\\n\", up_ver()); return 0; }\n",
+		0644) == 0);
+	snprintf(p, sizeof(p), "%s/libup-2.0/Makefile", src_root);
+	CHECK(write_text_file(
+		p,
+		"all:\n"
+		"\tclang -fPIC -dynamiclib up.c -Wl,-install_name,@rpath/libup.dylib -Wl,-headerpad_max_install_names -o libup.dylib\n"
+		"\tclang cli.c -L. -lup -Wl,-rpath,@loader_path/../lib -Wl,-headerpad_max_install_names -o upcli\n"
+		"install:\n"
+		"\tmkdir -p $(PREFIX)/lib $(PREFIX)/include $(PREFIX)/bin\n"
+		"\tcp libup.dylib $(PREFIX)/lib/\n"
+		"\tcp up.h $(PREFIX)/include/\n"
+		"\tcp upcli $(PREFIX)/bin/upcli\n",
+		0644) == 0);
+	snprintf(tgz_v2, sizeof(tgz_v2), "%s/libup-2.0.tar.gz", tar_dir);
+	CHECK(make_tar_gz(src_root, "libup-2.0", tgz_v2, sha_v2) == 0);
+
+	snprintf(rec_v2, sizeof(rec_v2), "%s/libup_v2.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"libup\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"2.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"make\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/upcli\"]\n",
+		 tgz_v2, sha_v2);
+	CHECK(write_text_file(rec_v2, toml, 0644) == 0);
+
+	/* Upgrade libup -> v2 */
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", rec_v2, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		if (res.exit_code != 0)
+			fprintf(stderr, "upgrade err: %s\n",
+				res.stderr_buf ? res.stderr_buf : "");
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+
+	/* verify must pass, upcli prints up=2, upcons still prints cons=1, upold is gone */
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "verify", NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	snprintf(p, sizeof(p), "%s/bin/upcli", user_root);
+	{
+		const char *const argv[] = { p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		CHECK(strcmp(res.stdout_buf, "up=2\n") == 0);
+		rime_proc_result_free(&res);
+	}
+	snprintf(p, sizeof(p), "%s/bin/upcons", user_root);
+	{
+		const char *const argv[] = { p, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		CHECK(strcmp(res.stdout_buf, "cons=1\n") == 0);
+		rime_proc_result_free(&res);
+	}
+	snprintf(p, sizeof(p), "%s/bin/upold", user_root);
+	CHECK(lstat(p, &st) < 0 && errno == ENOENT);
+
+	/* Check DB state: v1 has installed_on_request=0 & exposed_bins_json=[] */
+	CHECK(rime_db_open(&db, db_path, true) == 0);
+	CHECK(rime_db_list_packages(db, &pkgs, &n_pkgs) == 0);
+	for (i = 0; i < n_pkgs; i++) {
+		if (strcmp(pkgs[i].name, "libup") == 0) {
+			if (strcmp(pkgs[i].upstream_version, "1.0.0") == 0) {
+				snprintf(v1_id, sizeof(v1_id), "%s",
+					 pkgs[i].store_id);
+				CHECK(pkgs[i].installed_on_request == false);
+				CHECK(strcmp(pkgs[i].exposed_bins_json,
+					     "[]") == 0);
+			} else if (strcmp(pkgs[i].upstream_version,
+					  "2.0.0") == 0) {
+				snprintf(v2_id, sizeof(v2_id), "%s",
+					 pkgs[i].store_id);
+				CHECK(pkgs[i].installed_on_request == true);
+			}
+		}
+	}
+	CHECK(v1_id[0] != '\0' && v2_id[0] != '\0');
+	rime_db_package_list_free(pkgs, n_pkgs);
+	pkgs = NULL;
+	n_pkgs = 0;
+	rime_db_close(db);
+	db = NULL;
+
+	/* GC while upcons still depends on v1 -> keeps v1 */
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "gc", "--json", NULL };
+		yyjson_val *root;
+		yyjson_val *rem;
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		doc = yyjson_read(res.stdout_buf, res.stdout_len, 0);
+		CHECK(doc != NULL);
+		root = yyjson_doc_get_root(doc);
+		rem = yyjson_obj_get(root, "removed_store_ids");
+		CHECK(rem != NULL);
+		CHECK(yyjson_arr_size(rem) == 0);
+		yyjson_doc_free(doc);
+		doc = NULL;
+		rime_proc_result_free(&res);
+	}
+
+	/* Remove upcons, then GC -> collects v1, keeps v2, verify passes */
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "upcons", NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "gc", "--json", NULL };
+		yyjson_val *root;
+		yyjson_val *rem;
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		doc = yyjson_read(res.stdout_buf, res.stdout_len, 0);
+		CHECK(doc != NULL);
+		root = yyjson_doc_get_root(doc);
+		rem = yyjson_obj_get(root, "removed_store_ids");
+		CHECK(rem != NULL);
+		CHECK(yyjson_arr_size(rem) == 1);
+		CHECK(strcmp(yyjson_get_str(yyjson_arr_get_first(rem)),
+			     v1_id) == 0);
+		yyjson_doc_free(doc);
+		doc = NULL;
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "verify", NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "libup", NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+
+out:
+	yyjson_doc_free(doc);
+	rime_db_package_list_free(pkgs, n_pkgs);
+	rime_db_close(db);
+	rime_proc_result_free(&res);
+	return ret;
+}
+
+static int test_rollback_restores_bins_and_remove_post_commit(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char store_dir[PATH_MAX];
+	char db_path[PATH_MAX];
+	char src_root[PATH_MAX];
+	char tar_dir[PATH_MAX];
+	char rec_dir[PATH_MAX];
+	char p[PATH_MAX];
+	char link_path[PATH_MAX];
+	char link_target_before[PATH_MAX];
+	char link_target_after[PATH_MAX];
+	ssize_t rlen;
+	char tgz1[PATH_MAX];
+	char tgz2[PATH_MAX];
+	char sha1[RIME_SHA256_HEX_LEN + 1];
+	char sha2[RIME_SHA256_HEX_LEN + 1];
+	char rec1[PATH_MAX];
+	char rec2[PATH_MAX];
+	char rec_ow[PATH_MAX];
+	char ow_bin[PATH_MAX];
+	char toml[4096];
+	struct rime_proc_result res = { 0 };
+	struct stat st;
+	size_t n_staging = 0;
+	char *file_buf = NULL;
+	size_t file_len = 0;
+
+	snprintf(user_root, sizeof(user_root), "%s/rb-user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/rb-global", tmp_root);
+	snprintf(store_dir, sizeof(store_dir), "%s/store", user_root);
+	snprintf(db_path, sizeof(db_path), "%s/var/rime.sqlite", user_root);
+	snprintf(src_root, sizeof(src_root), "%s/rb-src", tmp_root);
+	snprintf(tar_dir, sizeof(tar_dir), "%s/rb-tar", tmp_root);
+	snprintf(rec_dir, sizeof(rec_dir), "%s/rb-rec", tmp_root);
+
+	CHECK(rime_fs_mkdir_p(user_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(global_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(src_root, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(tar_dir, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(rec_dir, 0755) == 0);
+
+	snprintf(p, sizeof(p), "%s/rbtool-1.0", src_root);
+	CHECK(rime_fs_mkdir_p(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/rbtool-1.0/README", src_root);
+	CHECK(write_text_file(p, "v1\n", 0644) == 0);
+	snprintf(tgz1, sizeof(tgz1), "%s/rbtool-1.0.tar.gz", tar_dir);
+	CHECK(make_tar_gz(src_root, "rbtool-1.0", tgz1, sha1) == 0);
+
+	snprintf(p, sizeof(p), "%s/rbtool-2.0", src_root);
+	CHECK(rime_fs_mkdir_p(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/rbtool-2.0/README", src_root);
+	CHECK(write_text_file(p, "v2\n", 0644) == 0);
+	snprintf(tgz2, sizeof(tgz2), "%s/rbtool-2.0.tar.gz", tar_dir);
+	CHECK(make_tar_gz(src_root, "rbtool-2.0", tgz2, sha2) == 0);
+
+	snprintf(rec1, sizeof(rec1), "%s/rbtool_v1.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"rbtool\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin && printf '#!/bin/sh\\necho rb_v1\\n' > $RIME_PREFIX/bin/myrb && /bin/chmod 0755 $RIME_PREFIX/bin/myrb\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/myrb\"]\n",
+		 tgz1, sha1);
+	CHECK(write_text_file(rec1, toml, 0644) == 0);
+
+	snprintf(rec2, sizeof(rec2), "%s/rbtool_v2.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"rbtool\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"2.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin && printf '#!/bin/sh\\necho rb_v2\\n' > $RIME_PREFIX/bin/myrb && /bin/chmod 0755 $RIME_PREFIX/bin/myrb\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/myrb\"]\n",
+		 tgz2, sha2);
+	CHECK(write_text_file(rec2, toml, 0644) == 0);
+
+	/* Install v1 */
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", rec1, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	snprintf(link_path, sizeof(link_path), "%s/bin/myrb", user_root);
+	rlen = readlink(link_path, link_target_before,
+			sizeof(link_target_before) - 1);
+	CHECK(rlen > 0);
+	link_target_before[rlen] = '\0';
+
+	/* Subtest A: inject DB insert failure during upgrade to v2 */
+	CHECK(exec_sqlite_sql(
+		db_path,
+		"CREATE TRIGGER fail_ins BEFORE INSERT ON packages "
+		"BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;") == 0);
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "install", rec2, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(exec_sqlite_sql(db_path, "DROP TRIGGER fail_ins;") == 0);
+
+	/* Original v1 symlink and binary must be restored intact */
+	CHECK(lstat(link_path, &st) == 0 && S_ISLNK(st.st_mode));
+	rlen = readlink(link_path, link_target_after,
+			sizeof(link_target_after) - 1);
+	CHECK(rlen > 0);
+	link_target_after[rlen] = '\0';
+	CHECK(strcmp(link_target_before, link_target_after) == 0);
+	{
+		const char *const argv[] = { link_path, NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		CHECK(strcmp(res.stdout_buf, "rb_v1\n") == 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(count_staging_dirs(store_dir, &n_staging) == 0 && n_staging == 0);
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "verify", NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+
+	/* Subtest B: --force over regular file restored on DB insert failure */
+	snprintf(ow_bin, sizeof(ow_bin), "%s/bin/overwritten", user_root);
+	CHECK(write_text_file(ow_bin, "keep_regular_file\n", 0755) == 0);
+
+	snprintf(rec_ow, sizeof(rec_ow), "%s/rbow.toml", rec_dir);
+	snprintf(toml, sizeof(toml),
+		 "[package]\n"
+		 "name = \"rbow\"\n"
+		 "kind = \"cli\"\n"
+		 "upstream_version = \"1.0.0\"\n"
+		 "revision = 1\n\n"
+		 "[source]\n"
+		 "url = \"file://%s\"\n"
+		 "sha256 = \"%s\"\n\n"
+		 "[build]\n"
+		 "preset = \"custom\"\n"
+		 "install = \"/bin/mkdir -p $RIME_PREFIX/bin && printf '#!/bin/sh\\necho new\\n' > $RIME_PREFIX/bin/overwritten && /bin/chmod 0755 $RIME_PREFIX/bin/overwritten\"\n\n"
+		 "[outputs]\n"
+		 "bins = [\"bin/overwritten\"]\n",
+		 tgz1, sha1);
+	CHECK(write_text_file(rec_ow, toml, 0644) == 0);
+
+	CHECK(exec_sqlite_sql(
+		db_path,
+		"CREATE TRIGGER fail_ins BEFORE INSERT ON packages "
+		"BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;") == 0);
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "install", "--force", rec_ow, NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(exec_sqlite_sql(db_path, "DROP TRIGGER fail_ins;") == 0);
+
+	CHECK(lstat(ow_bin, &st) == 0 && S_ISREG(st.st_mode));
+	CHECK(rime_fs_read_file(ow_bin, &file_buf, &file_len) == 0);
+	CHECK(strcmp(file_buf, "keep_regular_file\n") == 0);
+	free(file_buf);
+	file_buf = NULL;
+
+	/* Subtest C: remove must not unlink bin/myrb before DB commit */
+	CHECK(exec_sqlite_sql(
+		db_path,
+		"CREATE TRIGGER fail_del BEFORE DELETE ON packages "
+		"BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;") == 0);
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "rbtool", NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code != 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(exec_sqlite_sql(db_path, "DROP TRIGGER fail_del;") == 0);
+
+	CHECK(lstat(link_path, &st) == 0 && S_ISLNK(st.st_mode));
+	{
+		const char *const argv[] = { RIME_BIN_PATH, "verify", NULL };
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "remove", "rbtool", NULL
+		};
+
+		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+	}
+	CHECK(lstat(link_path, &st) < 0 && errno == ENOENT);
+
+out:
+	free(file_buf);
+	rime_proc_result_free(&res);
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -1260,7 +2177,11 @@ int main(void)
 						     recipes_dir) < 0 ||
 	    test_audit_rejects_stray_link_and_undeclared_dyn(tmp_root,
 							     recipes_dir) < 0 ||
-	    test_universal_conflict_verify_fail_and_cmake_preset(tmp_root) < 0) {
+	    test_universal_conflict_verify_fail_and_cmake_preset(tmp_root) < 0 ||
+	    test_staged_symlink_escape_rejection(tmp_root) < 0 ||
+	    test_db_store_path_containment_in_gc_and_remove(tmp_root) < 0 ||
+	    test_upgrade_transfers_ownership_and_gc(tmp_root) < 0 ||
+	    test_rollback_restores_bins_and_remove_post_commit(tmp_root) < 0) {
 		ret = 1;
 	}
 

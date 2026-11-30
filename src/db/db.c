@@ -1028,6 +1028,51 @@ out:
 	return ret;
 }
 
+int rime_db_update_package_bins(struct rime_db *db, const char *store_id,
+				const char *exposed_bins_json)
+{
+	static const char SQL[] =
+		"UPDATE packages SET exposed_bins_json = ? WHERE store_id = ?;";
+	int ret = 0;
+	sqlite3_stmt *stmt = NULL;
+	int rc;
+
+	if (!db || !store_id || !exposed_bins_json) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (db->read_only) {
+		ret = -EROFS;
+		goto out;
+	}
+
+	rc = sqlite3_prepare_v2(db->conn, SQL, -1, &stmt, NULL);
+	if (rc != SQLITE_OK) {
+		ret = map_sqlite_err(db->conn, rc);
+		goto out;
+	}
+
+	ret = bind_opt_text(stmt, 1, exposed_bins_json);
+	if (ret == 0)
+		ret = bind_opt_text(stmt, 2, store_id);
+	if (ret < 0)
+		goto out_fin;
+
+	rc = sqlite3_step(stmt);
+	if (rc != SQLITE_DONE) {
+		ret = map_sqlite_err(db->conn, rc);
+		goto out_fin;
+	}
+
+	if (sqlite3_changes(db->conn) == 0)
+		ret = -ENOENT;
+
+out_fin:
+	sqlite3_finalize(stmt);
+out:
+	return ret;
+}
+
 int rime_db_delete_package(struct rime_db *db, const char *store_id)
 {
 	static const char SQL[] = "DELETE FROM packages WHERE store_id = ?;";
