@@ -1,0 +1,34 @@
+{
+  "token": "visual-studio-code",
+  "full_token": "visual-studio-code",
+  "version": "1.96.0",
+  "desc": "Open source code editor",
+  "homepage": "https://code.visualstudio.com/",
+  "url": "https://update.code.visualstudio.com/1.96.0/darwin-arm64/stable",
+  "sha256": "no_check",
+  "auto_updates": true,
+  "artifacts": [
+    { "app": ["Visual Studio Code.app"] },
+    {
+      "binary": [
+        "$APPDIR/Visual Studio Code.app/Contents/Resources/app/bin/code",
+        { "target": "$HOMEBREW_PREFIX/bin/code" },
+        { "target": "$HOMEBREW_PREFIX/bin/code-insiders" }
+      ]
+    },
+    {
+      "uninstall": [
+        {
+          "quit": ["com.microsoft.VSCode"],
+          "launchctl": ["com.microsoft.VSCode.ShipIt"],
+          "delete": ["/Applications/Visual Studio Code.app"]
+        }
+      ]
+    },
+    {
+      "zap": [
+        { "trash": ["~/Library/Application Support/Code"] }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "name": "openssl@3",
+  "full_name": "openssl@3",
+  "desc": "TLS/SSL and crypto library",
+  "homepage": "https://openssl-library.org/",
+  "license": "Apache-2.0",
+  "versions": {
+    "stable": "3.5.0",
+    "head": "master",
+    "bottle": false
+  },
+  "urls": {
+    "stable": {
+      "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz",
+      "checksum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "dependencies": ["ca-certificates", "zlib"],
+  "build_dependencies": ["cmake", "python@3.13"],
+  "bottle": {
+    "stable": {
+      "files": {
+        "arm64_sequoia": {
+          "url": "https://example.invalid/openssl-3.bottle.tar.gz",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+      }
+    }
+  }
+}

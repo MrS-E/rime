@@ -110,13 +110,14 @@ static size_t write_mem_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
 {
 	struct mem_buf *mb = userdata;
 	size_t total = size * nmemb;
+	size_t ret = 0;
 	char *new_data;
 	size_t new_cap;
 
 	if (size != 0 && total / size != nmemb)
-		return 0;
+		goto out;
 	if (total > (size_t)(64 * 1024 * 1024) - mb->len)
-		return 0;
+		goto out;
 
 	if (mb->len + total + 1 > mb->cap) {
 		new_cap = mb->cap == 0 ? 4096 : mb->cap * 2;
@@ -124,7 +125,7 @@ static size_t write_mem_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
 			new_cap *= 2;
 		new_data = realloc(mb->data, new_cap);
 		if (!new_data)
-			return 0;
+			goto out;
 		mb->data = new_data;
 		mb->cap = new_cap;
 	}
@@ -132,7 +133,9 @@ static size_t write_mem_cb(void *ptr, size_t size, size_t nmemb, void *userdata)
 	memcpy(mb->data + mb->len, ptr, total);
 	mb->len += total;
 	mb->data[mb->len] = '\0';
-	return total;
+	ret = total;
+out:
+	return ret;
 }
 
 int rime_fetch_url_to_buf(const char *url, char **out_buf, size_t *out_len,

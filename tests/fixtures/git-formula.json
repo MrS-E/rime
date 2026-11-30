@@ -1,0 +1,32 @@
+{
+  "name": "example-git-tool",
+  "full_name": "example-git-tool",
+  "desc": "Example Formula backed by a Git source",
+  "homepage": "https://example.invalid/example-git-tool",
+  "license": "MIT",
+  "versions": {
+    "stable": "1.2.0",
+    "head": "main",
+    "bottle": false
+  },
+  "urls": {
+    "stable": {
+      "url": "https://github.com/example/example-git-tool.git",
+      "using": "git",
+      "tag": "v1.2.0",
+      "revision": "0123456789abcdef0123456789abcdef01234567"
+    }
+  },
+  "dependencies": ["openssl@3"],
+  "build_dependencies": [],
+  "bottle": {
+    "stable": {
+      "files": {
+        "arm64_sequoia": {
+          "url": "https://example.invalid/example-git-tool.bottle.tar.gz",
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        }
+      }
+    }
+  }
+}

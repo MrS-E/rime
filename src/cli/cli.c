@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 struct cli_opts {
 	enum rime_scope scope;
@@ -41,6 +42,7 @@ static void print_usage(FILE *out)
 		"  outdated [<recipe.toml>...] [--scope=user|global] [--json]\n"
 		"  gc [--scope=user|global] [--json]\n"
 		"  verify [--scope=user|global] [--json]\n"
+		"  import <brew-cask|brew-formula|nix> <target> [-o out.toml]\n"
 		"\n"
 		"Options:\n"
 		"  --scope=user|global   Target scope (default: user)\n"
@@ -50,6 +52,15 @@ static void print_usage(FILE *out)
 		"  --json                Emit machine-readable JSON output\n"
 		"  -h, --help            Show this help message\n"
 		"  -V, --version         Show rime version\n");
+}
+
+static void print_import_usage(FILE *out)
+{
+	fprintf(out,
+		"Usage: rime import <brew-cask|brew-formula|nix> <target> [-o out.toml]\n"
+		"\n"
+		"Import Homebrew Cask or Formula metadata, or a local Nix expression,\n"
+		"as a draft canonical TOML recipe. Review all TODO comments before use.\n");
 }
 
 static int parse_scope_value(const char *val, enum rime_scope *out_scope)
@@ -1504,7 +1515,7 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 	for (i = 2; i < argc; i++) {
 		if (strcmp(argv[i], "-h") == 0 ||
 		    strcmp(argv[i], "--help") == 0) {
-			print_usage(out);
+			print_import_usage(out);
 			goto out;
 		} else if (strcmp(argv[i], "-o") == 0) {
 			if (i + 1 >= argc) {
@@ -1533,8 +1544,7 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 	}
 
 	if (!kind || !target) {
-		fprintf(err,
-			"Usage: rime import <brew-cask|brew-formula|nix> <target> [-o out.toml]\n");
+		print_import_usage(err);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1562,21 +1572,60 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 	}
 
 	if (out_path) {
-		FILE *fp = fopen(out_path, "wb");
+		char tmp_path[PATH_MAX];
+		int n;
+		int fd;
+		FILE *fp;
 
-		if (!fp) {
+		n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX",
+			     out_path);
+		if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+			ret = -ENAMETOOLONG;
+			fprintf(err, "rime import: output path too long\n");
+			goto out_free;
+		}
+
+		fd = mkstemp(tmp_path);
+		if (fd < 0) {
 			ret = -errno;
-			fprintf(err, "rime import: failed to write %s: %s\n",
+			fprintf(err, "rime import: failed to create temp file for %s: %s\n",
 				out_path, strerror(-ret));
 			goto out_free;
 		}
+
+		fp = fdopen(fd, "wb");
+		if (!fp) {
+			ret = -errno;
+			close(fd);
+			unlink(tmp_path);
+			fprintf(err, "rime import: failed to open %s: %s\n",
+				out_path, strerror(-ret));
+			goto out_free;
+		}
+
 		if (toml_len > 0 && fwrite(toml_buf, 1, toml_len, fp) != toml_len) {
 			ret = -EIO;
 			fclose(fp);
+			unlink(tmp_path);
 			fprintf(err, "rime import: failed to write %s\n", out_path);
 			goto out_free;
 		}
-		fclose(fp);
+
+		if (fclose(fp) != 0) {
+			ret = -errno;
+			unlink(tmp_path);
+			fprintf(err, "rime import: failed to close %s: %s\n",
+				out_path, strerror(-ret));
+			goto out_free;
+		}
+
+		if (rename(tmp_path, out_path) != 0) {
+			ret = -errno;
+			unlink(tmp_path);
+			fprintf(err, "rime import: failed to rename %s: %s\n",
+				out_path, strerror(-ret));
+			goto out_free;
+		}
 	} else {
 		fwrite(toml_buf, 1, toml_len, out);
 	}
