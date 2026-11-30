@@ -3,12 +3,14 @@
 #include <AvailabilityMacros.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -409,6 +411,58 @@ out:
 	return ret;
 }
 
+static int resolve_exec_in_envp(const char *cmd, const char *const *envp,
+				char *out_path, size_t cap)
+{
+	int ret = -ENOENT;
+	const char *path_val = NULL;
+	const char *p;
+	size_t i;
+
+	for (i = 0; envp && envp[i] != NULL; i++) {
+		if (strncmp(envp[i], "PATH=", 5) == 0) {
+			path_val = envp[i] + 5;
+			break;
+		}
+	}
+
+	if (!path_val || path_val[0] == '\0')
+		goto out;
+
+	p = path_val;
+	for (;;) {
+		const char *colon = strchr(p, ':');
+		size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
+		char cand[PATH_MAX];
+		struct stat st;
+		int n;
+
+		if (dir_len == 0)
+			n = snprintf(cand, sizeof(cand), "./%s", cmd);
+		else
+			n = snprintf(cand, sizeof(cand), "%.*s/%s",
+				     (int)dir_len, p, cmd);
+
+		if (n > 0 && (size_t)n < sizeof(cand) &&
+		    stat(cand, &st) == 0 && S_ISREG(st.st_mode) &&
+		    access(cand, X_OK) == 0) {
+			if ((size_t)n >= cap) {
+				ret = -ENAMETOOLONG;
+				goto out;
+			}
+			memcpy(out_path, cand, (size_t)n + 1);
+			ret = 0;
+			goto out;
+		}
+
+		if (!colon)
+			break;
+		p = colon + 1;
+	}
+out:
+	return ret;
+}
+
 int rime_proc_run(const struct rime_proc_opts *opts,
 		  struct rime_proc_result *res)
 {
@@ -530,8 +584,20 @@ int rime_proc_run(const struct rime_proc_opts *opts,
 
 	envp = (char *const *)(opts->envp ? opts->envp : (const char *const *)environ);
 	if (opts->use_path) {
-		rc = posix_spawnp(&pid, opts->argv[0], &fa, &attr,
-				  (char *const *)opts->argv, envp);
+		if (opts->envp && strchr(opts->argv[0], '/') == NULL) {
+			char resolved_bin[PATH_MAX];
+
+			ret = resolve_exec_in_envp(opts->argv[0], opts->envp,
+						   resolved_bin,
+						   sizeof(resolved_bin));
+			if (ret < 0)
+				goto out_attr;
+			rc = posix_spawn(&pid, resolved_bin, &fa, &attr,
+					 (char *const *)opts->argv, envp);
+		} else {
+			rc = posix_spawnp(&pid, opts->argv[0], &fa, &attr,
+					  (char *const *)opts->argv, envp);
+		}
 	} else {
 		rc = posix_spawn(&pid, opts->argv[0], &fa, &attr,
 				 (char *const *)opts->argv, envp);
