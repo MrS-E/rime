@@ -8,6 +8,7 @@
 #include "recipe/recipe.h"
 #include "yyjson/yyjson.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -2005,6 +2006,269 @@ out:
 	return ret;
 }
 
+static int make_file_in(const char *dir, const char *name)
+{
+	int ret = 0;
+	char path[PATH_MAX];
+
+	CHECK(rime_fs_mkdir_p(dir, 0755) == 0);
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	CHECK(rime_fs_write_file_atomic(path, "precious\n", 9, 0644) == 0);
+out:
+	return ret;
+}
+
+static int test_case_insensitive_guard_in_scope(const char *tmp_root,
+						enum rime_scope scope,
+						bool *fs_ci_out)
+{
+	static const char *const home_variants[] = {
+		"~/.SSH",
+		"~/.Ssh/id_ed25519",
+		"~/.SSH/id_ed25519",
+		"~/.GNUPG",
+		"~/.AWS",
+		"~/.ZSHRC",
+		"~/.local/RIME",
+		"~/.local/Rime/var/rime.sqlite",
+		"~/.LOCAL",
+		"~/.CONFIG",
+		"~/PICTURES",
+		"~/pictures/Precious",
+		"~/MUSIC",
+		"~/desktop",
+		"~/library",
+		"~/LIBRARY/Keychains",
+		"~/library/Keychains",
+		"~/Library/KEYCHAINS",
+		"~/Library/keychains/login.keychain-db",
+		"~/Library/Mobile documents",
+		"~/Library/MAIL",
+		"~/Library/Application Support/addressbook",
+		"~/Library/Application Support/ADDRESSBOOK/ab",
+		"~/Library/application support/AddressBook",
+		"~/Library/Preferences/COM.APPLE.finder.plist",
+		"~/Library/Preferences/com.APPLE.finder.plist",
+		"~/Library/Preferences/Com.Apple.dock.plist",
+		"~/Library/Preferences/BYHOST",
+		"~/Library/Caches/com.APPLE.Safari",
+		"~/Library/Caches/APPLE",
+		"~/APPLICATIONS",
+		NULL
+	};
+	int ret = 0;
+	const char *tag = scope == RIME_SCOPE_USER ? "ciu" : "cig";
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char fake_home[PATH_MAX];
+	struct rime_paths paths;
+	struct rime_paths other;
+	char resolved[PATH_MAX];
+	char err[256];
+	char dir[PATH_MAX];
+	char p1[PATH_MAX];
+	char p2[PATH_MAX];
+	char keep_ssh[PATH_MAX];
+	char keep_pic[PATH_MAX];
+	char keep_ab[PATH_MAX];
+	char keep_kc[PATH_MAX];
+	char keep_db[PATH_MAX];
+	char upper_prefix[PATH_MAX];
+	char upper_db[PATH_MAX];
+	struct stat st;
+	bool exists = false;
+	bool fs_ci = false;
+	size_t i;
+	char *c;
+
+	snprintf(user_root, sizeof(user_root), "%s/%s_user", tmp_root, tag);
+	snprintf(global_root, sizeof(global_root), "%s/%s_global", tmp_root,
+		 tag);
+	snprintf(fake_home, sizeof(fake_home), "%s/%s_home", tmp_root, tag);
+	CHECK(rime_fs_mkdir_p(fake_home, 0755) == 0);
+	CHECK(setenv("RIME_USER_ROOT", user_root, 1) == 0);
+	CHECK(setenv("RIME_GLOBAL_ROOT", global_root, 1) == 0);
+	CHECK(setenv("HOME", fake_home, 1) == 0);
+	CHECK(rime_paths_init(&paths, scope) == 0);
+	CHECK(rime_paths_init(&other, rime_scope_opposite(scope)) == 0);
+	CHECK(rime_paths_ensure_dirs(&paths) == 0);
+	CHECK(rime_paths_ensure_dirs(&other) == 0);
+
+	/* protected targets that must survive */
+	snprintf(dir, sizeof(dir), "%s/.ssh", fake_home);
+	CHECK(make_file_in(dir, "id_ed25519") == 0);
+	snprintf(keep_ssh, sizeof(keep_ssh), "%s/id_ed25519", dir);
+	snprintf(dir, sizeof(dir), "%s/Pictures/Precious", fake_home);
+	CHECK(make_file_in(dir, "secret.txt") == 0);
+	snprintf(keep_pic, sizeof(keep_pic), "%s/secret.txt", dir);
+	snprintf(dir, sizeof(dir),
+		 "%s/Library/Application Support/AddressBook", fake_home);
+	CHECK(make_file_in(dir, "ab.db") == 0);
+	snprintf(keep_ab, sizeof(keep_ab), "%s/ab.db", dir);
+	snprintf(dir, sizeof(dir), "%s/Library/Keychains", fake_home);
+	CHECK(make_file_in(dir, "login.keychain-db") == 0);
+	snprintf(keep_kc, sizeof(keep_kc), "%s/login.keychain-db", dir);
+	snprintf(dir, sizeof(dir), "%s/.local/rime/var", fake_home);
+	CHECK(make_file_in(dir, "rime.sqlite") == 0);
+	snprintf(keep_db, sizeof(keep_db), "%s/rime.sqlite", dir);
+
+	/* does the host fs alias a differently-cased leaf onto .ssh? */
+	snprintf(p1, sizeof(p1), "%s/.SSH", fake_home);
+	fs_ci = lstat(p1, &st) == 0;
+	*fs_ci_out = fs_ci;
+	if (fs_ci) {
+		snprintf(p2, sizeof(p2), "%s/.SSH/id_ed25519", fake_home);
+		CHECK(lstat(p2, &st) == 0);
+	}
+
+	for (i = 0; home_variants[i]; i++) {
+		if (rime_cask_validate_zap_path(&paths, home_variants[i],
+						resolved, sizeof(resolved),
+						err, sizeof(err)) >= 0) {
+			fprintf(stderr, "case variant not refused (%s): %s\n",
+				rime_scope_name(scope), home_variants[i]);
+			ret = -1;
+			goto out;
+		}
+	}
+
+	/* absolute forms under HOME */
+	snprintf(p1, sizeof(p1), "%s/.SSH", fake_home);
+	CHECK(rime_cask_validate_zap_path(&paths, p1, resolved,
+					  sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	snprintf(p1, sizeof(p1), "%s/.local/RIME", fake_home);
+	CHECK(rime_cask_validate_zap_path(&paths, p1, resolved,
+					  sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	snprintf(p1, sizeof(p1), "%s/PICTURES", fake_home);
+	CHECK(rime_cask_validate_zap_path(&paths, p1, resolved,
+					  sizeof(resolved), err,
+					  sizeof(err)) < 0);
+
+	/* rime's own prefix and DB in odd case (leaf left unresolved) */
+	snprintf(upper_prefix, sizeof(upper_prefix), "%s", paths.prefix);
+	c = strrchr(upper_prefix, '/');
+	CHECK(c != NULL);
+	for (c++; *c; c++)
+		*c = (char)toupper((unsigned char)*c);
+	CHECK(rime_cask_validate_zap_path(&paths, upper_prefix, resolved,
+					  sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	snprintf(upper_db, sizeof(upper_db), "%s/var/RIME.SQLITE",
+		 paths.prefix);
+	CHECK(rime_cask_validate_zap_path(&paths, upper_db, resolved,
+					  sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	snprintf(upper_db, sizeof(upper_db), "%s/STORE", paths.prefix);
+	CHECK(rime_cask_validate_zap_path(&paths, upper_db, resolved,
+					  sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	CHECK(rime_cask_validate_zap_path(&paths, "/APPLICATIONS/Safari.app",
+					  resolved, sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	CHECK(rime_cask_validate_zap_path(&paths, "/library/Frameworks/X",
+					  resolved, sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	CHECK(rime_cask_validate_zap_path(&paths, "/USR/local/bin/x",
+					  resolved, sizeof(resolved), err,
+					  sizeof(err)) < 0);
+	CHECK(rime_cask_validate_zap_path(&paths, "/Library/Preferences/COM.APPLE.x",
+					  resolved, sizeof(resolved), err,
+					  sizeof(err)) < 0);
+
+	/* legitimate app-specific nested paths remain accepted */
+	CHECK(rime_cask_validate_zap_path(&paths,
+					  "~/Library/Application Support/ValidApp",
+					  resolved, sizeof(resolved), err,
+					  sizeof(err)) == 0);
+	CHECK(rime_cask_validate_zap_path(&paths,
+					  "~/Library/Caches/com.example.VALIDAPP",
+					  resolved, sizeof(resolved), err,
+					  sizeof(err)) == 0);
+
+	/* DB-backed remove --zap fails closed on mixed-case variants */
+	{
+		struct rime_db *db = NULL;
+		struct rime_db_app app = { 0 };
+		struct rime_db_uninstall_rule rules[8] = {
+			{ .rule_kind = "zap", .value = "~/.SSH" },
+			{ .rule_kind = "zap", .value = "~/.local/RIME" },
+			{ .rule_kind = "zap",
+			  .value = "~/Library/Application Support/addressbook" },
+			{ .rule_kind = "zap", .value = "~/library/Keychains" },
+			{ .rule_kind = "zap", .value = "~/PICTURES" },
+			{ .rule_kind = "zap",
+			  .value = "~/Library/Preferences/com.APPLE.finder.plist" },
+			{ .rule_kind = "delete", .value = "~/.SSH" },
+			{ .rule_kind = "delete", .value = "~/PICTURES/Precious" },
+		};
+		char target[PATH_MAX];
+		char token[32];
+		struct rime_proc_result res = { 0 };
+		const char *argv_user[] = {
+			RIME_BIN_PATH, "remove", "--zap", token, NULL
+		};
+		const char *argv_global[] = {
+			RIME_BIN_PATH, "remove", "--zap", token,
+			"--scope=global", NULL
+		};
+
+		snprintf(token, sizeof(token), "%sapp", tag);
+		snprintf(target, sizeof(target), "%s/CiApp.app",
+			 paths.apps_dir);
+		app.token = token;
+		app.install_type = "app";
+		app.target_path = target;
+		app.bundle_id = "com.example.CiApp";
+		app.upstream_version = "1.0.0";
+		app.recorded_bundle_short_version = "1.0.0";
+		app.recorded_bundle_version = "1";
+		app.src_url = "file:///nonexistent";
+		app.src_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+		CHECK(rime_db_open(&db, paths.db_path, false) == 0);
+		CHECK(rime_db_begin(db) == 0);
+		CHECK(rime_db_insert_app(db, &app, rules, 8) == 0);
+		CHECK(rime_db_commit(db) == 0);
+		rime_db_close(db);
+
+		CHECK(run_rime(scope == RIME_SCOPE_USER ? argv_user : argv_global,
+			       user_root, global_root, fake_home, &res) == 0);
+		CHECK(res.exit_code == 1);
+		rime_proc_result_free(&res);
+	}
+
+	CHECK(rime_fs_exists(keep_ssh, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(keep_pic, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(keep_ab, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(keep_kc, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(keep_db, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(paths.db_path, &exists) == 0 && exists);
+out:
+	(void)unsetenv("RIME_USER_ROOT");
+	(void)unsetenv("RIME_GLOBAL_ROOT");
+	(void)unsetenv("HOME");
+	return ret;
+}
+
+static int test_case_insensitive_guards(const char *tmp_root)
+{
+	int ret = 0;
+	bool ci_user = false;
+	bool ci_global = false;
+
+	CHECK(test_case_insensitive_guard_in_scope(tmp_root,
+						   RIME_SCOPE_USER,
+						   &ci_user) == 0);
+	CHECK(test_case_insensitive_guard_in_scope(tmp_root,
+						   RIME_SCOPE_GLOBAL,
+						   &ci_global) == 0);
+	printf("test_cask: host fs case-insensitive: %s\n",
+	       ci_user && ci_global ? "yes" : "no");
+out:
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -2019,7 +2283,8 @@ int main(void)
 	if (test_cask_lifecycle_quarantine_and_cross_scope(tmp_root) < 0 ||
 	    test_pkg_rejection_and_security_guards(tmp_root) < 0 ||
 	    test_cask_fixes_rollback_tar_pkgutil_and_global_zap(tmp_root) < 0 ||
-	    test_zap_symlink_leaf_and_home_guards(tmp_root) < 0) {
+	    test_zap_symlink_leaf_and_home_guards(tmp_root) < 0 ||
+	    test_case_insensitive_guards(tmp_root) < 0) {
 		ret = 1;
 	}
 

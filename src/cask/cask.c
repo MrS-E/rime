@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -293,9 +294,9 @@ static bool is_under_prefix(const char *path, const char *prefix)
 		goto out;
 
 	plen = strlen(prefix);
-	if (strcmp(prefix, "/") == 0) {
+	if (strcasecmp(prefix, "/") == 0) {
 		inside = (path[0] == '/');
-	} else if (strncmp(path, prefix, plen) == 0 &&
+	} else if (strncasecmp(path, prefix, plen) == 0 &&
 		   (path[plen] == '\0' || path[plen] == '/')) {
 		inside = true;
 	}
@@ -334,9 +335,9 @@ static int canonicalize_with_deepest_ancestor(const char *path,
 
 		if (realpath(anc, real_anc)) {
 			anc_len = strlen(anc);
-			suffix = (strcmp(anc, "/") == 0 && path_len > 1) ?
+			suffix = (strcasecmp(anc, "/") == 0 && path_len > 1) ?
 				 path : (path + anc_len);
-			if (strcmp(real_anc, "/") == 0)
+			if (strcasecmp(real_anc, "/") == 0)
 				n = snprintf(out_canon, out_cap, "%s",
 					     suffix[0] ? suffix : "/");
 			else
@@ -423,14 +424,14 @@ static bool is_allowed_library_subpath(const char *lib_path)
 	for (i = 0; allowed_subs[i]; i++) {
 		size_t plen = strlen(allowed_subs[i]);
 
-		if (strncmp(lib_path, allowed_subs[i], plen) == 0) {
+		if (strncasecmp(lib_path, allowed_subs[i], plen) == 0) {
 			const char *tail = lib_path + plen;
 
 			if (tail[0] == '\0')
 				break;
-			if (strcmp(tail, "Apple") == 0 ||
-			    strncmp(tail, "Apple/", 6) == 0 ||
-			    strncmp(tail, "com.apple.", 10) == 0)
+			if (strcasecmp(tail, "Apple") == 0 ||
+			    strncasecmp(tail, "Apple/", 6) == 0 ||
+			    strncasecmp(tail, "com.apple.", 10) == 0)
 				break;
 			allowed = true;
 			break;
@@ -473,30 +474,30 @@ static bool is_allowed_home_library_subpath(const char *rel)
 	for (i = 0; allowed_subs[i]; i++) {
 		size_t plen = strlen(allowed_subs[i]);
 
-		if (strncmp(rel, allowed_subs[i], plen) == 0) {
+		if (strncasecmp(rel, allowed_subs[i], plen) == 0) {
 			const char *tail = rel + plen;
 
 			if (tail[0] == '\0')
 				break;
-			if (strcmp(tail, "Apple") == 0 ||
-			    strncmp(tail, "Apple/", 6) == 0 ||
-			    strncmp(tail, "com.apple.", 10) == 0)
+			if (strcasecmp(tail, "Apple") == 0 ||
+			    strncasecmp(tail, "Apple/", 6) == 0 ||
+			    strncasecmp(tail, "com.apple.", 10) == 0)
 				break;
-			if (strcmp(allowed_subs[i],
+			if (strcasecmp(allowed_subs[i],
 				   "Library/Preferences/") == 0) {
-				if (strcmp(tail, "ByHost") == 0)
+				if (strcasecmp(tail, "ByHost") == 0)
 					break;
-				if (strncmp(tail, "ByHost/", 7) == 0) {
+				if (strncasecmp(tail, "ByHost/", 7) == 0) {
 					const char *bh = tail + 7;
 
 					if (bh[0] == '\0' ||
-					    strcmp(bh, "Apple") == 0 ||
-					    strncmp(bh, "Apple/", 6) == 0 ||
-					    strncmp(bh, "com.apple.", 10) == 0)
+					    strcasecmp(bh, "Apple") == 0 ||
+					    strncasecmp(bh, "Apple/", 6) == 0 ||
+					    strncasecmp(bh, "com.apple.", 10) == 0)
 						break;
 				}
 			}
-			if (strcmp(allowed_subs[i],
+			if (strcasecmp(allowed_subs[i],
 				   "Library/Application Support/") == 0) {
 				if (is_under_prefix(tail, "AddressBook") ||
 				    is_under_prefix(tail, "CallHistoryDB") ||
@@ -509,9 +510,9 @@ static bool is_allowed_home_library_subpath(const char *rel)
 				    is_under_prefix(tail, "SyncServices"))
 					break;
 			}
-			if (strcmp(allowed_subs[i],
+			if (strcasecmp(allowed_subs[i],
 				   "Library/Cookies/") == 0 &&
-			    strcmp(tail, "Cookies.binarycookies") == 0)
+			    strcasecmp(tail, "Cookies.binarycookies") == 0)
 				break;
 			allowed = true;
 			break;
@@ -575,7 +576,7 @@ static bool is_protected_home_rel(const char *rel, const char *canon,
 	}
 
 	for (i = 0; sensitive_dot_exact[i]; i++) {
-		if (strcmp(rel, sensitive_dot_exact[i]) == 0) {
+		if (strcasecmp(rel, sensitive_dot_exact[i]) == 0) {
 			prot = true;
 			goto out;
 		}
@@ -600,9 +601,9 @@ static bool is_protected_home_rel(const char *rel, const char *canon,
 		    is_under_prefix(tail, "Safari.app") ||
 		    is_under_prefix(tail, "App Store.app") ||
 		    is_under_prefix(tail, "System Settings.app") ||
-		    strcmp(tail, "Apple") == 0 ||
-		    strncmp(tail, "Apple/", 6) == 0 ||
-		    strncmp(tail, "com.apple.", 10) == 0)
+		    strcasecmp(tail, "Apple") == 0 ||
+		    strncasecmp(tail, "Apple/", 6) == 0 ||
+		    strncasecmp(tail, "com.apple.", 10) == 0)
 			prot = true;
 		goto out;
 	}
@@ -614,7 +615,7 @@ static bool is_protected_home_rel(const char *rel, const char *canon,
 	if (rel[0] != '.' &&
 	    (!real_apps_dir || real_apps_dir[0] == '\0' ||
 	     !is_under_prefix(canon, real_apps_dir) ||
-	     strcmp(canon, real_apps_dir) == 0))
+	     strcasecmp(canon, real_apps_dir) == 0))
 		prot = true;
 out:
 	return prot;
@@ -664,13 +665,13 @@ static bool is_protected_canonical_path(const char *canon,
 					 sizeof(real_cache_dir));
 	}
 
-	if (strcmp(canon, "/") == 0 ||
-	    strcmp(canon, "/private") == 0 ||
-	    strcmp(canon, "/tmp") == 0 ||
-	    strcmp(canon, "/private/tmp") == 0 ||
-	    strcmp(canon, "/Applications") == 0 ||
-	    strcmp(canon, "/Library") == 0 ||
-	    strcmp(canon, "/Users") == 0) {
+	if (strcasecmp(canon, "/") == 0 ||
+	    strcasecmp(canon, "/private") == 0 ||
+	    strcasecmp(canon, "/tmp") == 0 ||
+	    strcasecmp(canon, "/private/tmp") == 0 ||
+	    strcasecmp(canon, "/Applications") == 0 ||
+	    strcasecmp(canon, "/Library") == 0 ||
+	    strcasecmp(canon, "/Users") == 0) {
 		prot = true;
 		goto out;
 	}
@@ -685,17 +686,17 @@ static bool is_protected_canonical_path(const char *canon,
 	if (real_home && real_home[0] != '\0' &&
 	    is_under_prefix(real_home, "/private/tmp") &&
 	    is_under_prefix(canon, real_home) &&
-	    strcmp(canon, real_home) != 0)
+	    strcasecmp(canon, real_home) != 0)
 		in_test_tmp_root = true;
 	if (real_apps_dir[0] != '\0' &&
 	    is_under_prefix(real_apps_dir, "/private/tmp") &&
 	    is_under_prefix(canon, real_apps_dir) &&
-	    strcmp(canon, real_apps_dir) != 0)
+	    strcasecmp(canon, real_apps_dir) != 0)
 		in_test_tmp_root = true;
 	if (real_prefix[0] != '\0' &&
 	    is_under_prefix(real_prefix, "/private/tmp") &&
 	    is_under_prefix(canon, real_prefix) &&
-	    strcmp(canon, real_prefix) != 0)
+	    strcasecmp(canon, real_prefix) != 0)
 		in_test_tmp_root = true;
 
 	if (is_under_prefix(canon, "/tmp") ||
@@ -708,7 +709,7 @@ static bool is_protected_canonical_path(const char *canon,
 		bool my_home = real_home && real_home[0] != '\0' &&
 			       is_under_prefix(real_home, "/Users") &&
 			       is_under_prefix(canon, real_home) &&
-			       strcmp(canon, real_home) != 0;
+			       strcasecmp(canon, real_home) != 0;
 
 		if (!my_home) {
 			prot = true;
@@ -733,8 +734,8 @@ static bool is_protected_canonical_path(const char *canon,
 	    is_under_prefix(canon, real_home)) {
 		const char *rel;
 
-		if (strcmp(canon, real_home) == 0 ||
-		    strcmp(real_home, "/") == 0) {
+		if (strcasecmp(canon, real_home) == 0 ||
+		    strcasecmp(real_home, "/") == 0) {
 			prot = true;
 			goto out;
 		}
@@ -746,8 +747,8 @@ static bool is_protected_canonical_path(const char *canon,
 	}
 
 	if (paths) {
-		if (strcmp(canon, real_prefix) == 0 ||
-		    strcmp(canon, real_apps_dir) == 0 ||
+		if (strcasecmp(canon, real_prefix) == 0 ||
+		    strcasecmp(canon, real_apps_dir) == 0 ||
 		    is_under_prefix(canon, real_store_dir) ||
 		    is_under_prefix(canon, real_var_dir) ||
 		    is_under_prefix(canon, real_bin_dir) ||
@@ -799,7 +800,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 		goto out;
 	}
 
-	if (strncmp(raw_path, "~/", 2) == 0) {
+	if (strncasecmp(raw_path, "~/", 2) == 0) {
 		from_home = true;
 		ret = resolve_home_dir(home, sizeof(home));
 		if (ret < 0) {
@@ -814,7 +815,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 			ret = -EPERM;
 			goto out;
 		}
-		if (strcmp(home, "/") == 0)
+		if (strcasecmp(home, "/") == 0)
 			n = snprintf(buf, sizeof(buf), "/%s", raw_path + 2);
 		else
 			n = snprintf(buf, sizeof(buf), "%s/%s",
@@ -851,7 +852,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 		len--;
 	}
 
-	if (strcmp(buf, "/") == 0) {
+	if (strcasecmp(buf, "/") == 0) {
 		set_err(err, err_cap, "refusing root %s path '%s'",
 			kind, raw_path);
 		ret = -EPERM;
@@ -888,7 +889,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 	if (ret < 0)
 		goto out;
 
-	if (strcmp(canon_parent, "/") == 0)
+	if (strcasecmp(canon_parent, "/") == 0)
 		n = snprintf(canon, sizeof(canon), "/%s", leaf);
 	else
 		n = snprintf(canon, sizeof(canon), "%s/%s",
@@ -901,7 +902,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 	if (from_home) {
 		if (!is_under_prefix(canon_parent, real_home) ||
 		    !is_under_prefix(canon, real_home) ||
-		    strcmp(canon, real_home) == 0) {
+		    strcasecmp(canon, real_home) == 0) {
 			set_err(err, err_cap,
 				"unsafe symlink traversal in %s path '%s' (escapes HOME)",
 				kind, raw_path);
@@ -911,7 +912,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 	} else if (is_under_prefix(buf, paths->apps_dir)) {
 		if (!is_under_prefix(canon_parent, real_apps_dir) ||
 		    !is_under_prefix(canon, real_apps_dir) ||
-		    strcmp(canon, real_apps_dir) == 0) {
+		    strcasecmp(canon, real_apps_dir) == 0) {
 			set_err(err, err_cap,
 				"unsafe symlink traversal in %s path '%s' (escapes '%s')",
 				kind, raw_path, paths->apps_dir);
@@ -921,7 +922,7 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 	} else if (is_under_prefix(buf, paths->prefix)) {
 		if (!is_under_prefix(canon_parent, real_prefix) ||
 		    !is_under_prefix(canon, real_prefix) ||
-		    strcmp(canon, real_prefix) == 0) {
+		    strcasecmp(canon, real_prefix) == 0) {
 			set_err(err, err_cap,
 				"unsafe symlink traversal in %s path '%s' (escapes '%s')",
 				kind, raw_path, paths->prefix);
