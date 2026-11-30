@@ -232,6 +232,34 @@ static int test_list_and_info_from_db(const char *tmp_root)
 		rime_proc_result_free(&res);
 	}
 
+	/* rime list --json copies package fields into its document */
+	{
+		const char *const argv[] = {
+			RIME_BIN_PATH, "list", "--json", NULL
+		};
+		CHECK(run_rime_proc(argv, user_root, global_root, &res) == 0);
+		CHECK(res.exit_code == 0);
+		doc = yyjson_read(res.stdout_buf, res.stdout_len, 0);
+		CHECK(doc != NULL);
+		root = yyjson_doc_get_root(doc);
+		CHECK(yyjson_arr_size(yyjson_obj_get(root, "packages")) == 1);
+		CHECK(yyjson_arr_size(yyjson_obj_get(root, "apps")) == 0);
+		val = yyjson_arr_get_first(yyjson_obj_get(root, "packages"));
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val, "store_id")),
+			     "bat-0.26.1-9f3a8c2d-arm64") == 0);
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val, "name")),
+			     "bat") == 0);
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val,
+							    "upstream_version")),
+			     "0.26.1") == 0);
+		CHECK(yyjson_get_int(yyjson_obj_get(val, "revision")) == 1);
+		CHECK(yyjson_get_bool(yyjson_obj_get(val,
+						     "installed_on_request")));
+		yyjson_doc_free(doc);
+		doc = NULL;
+		rime_proc_result_free(&res);
+	}
+
 	/* rime info bat --json */
 	{
 		const char *const argv[] = {
@@ -355,6 +383,18 @@ static int test_list_and_info_from_db(const char *tmp_root)
 			     "global") == 0);
 		CHECK(yyjson_arr_size(yyjson_obj_get(root, "packages")) == 0);
 		CHECK(yyjson_arr_size(yyjson_obj_get(root, "apps")) == 1);
+		val = yyjson_arr_get_first(yyjson_obj_get(root, "apps"));
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val, "token")),
+			     "firefox") == 0);
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val, "install_type")),
+			     "app") == 0);
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val,
+							    "upstream_version")),
+			     "135.0.1") == 0);
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val, "target_path")),
+			     "/Applications/Firefox.app") == 0);
+		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(val, "bundle_id")),
+			     "org.mozilla.firefox") == 0);
 		yyjson_doc_free(doc);
 		doc = NULL;
 		rime_proc_result_free(&res);

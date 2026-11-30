@@ -463,6 +463,118 @@ out:
 	return ret;
 }
 
+static int build_list_json(enum rime_scope scope,
+			   const struct rime_db_package *pkgs, size_t n_pkgs,
+			   const struct rime_db_app *apps, size_t n_apps,
+			   char **out_json)
+{
+	int ret = 0;
+	yyjson_mut_doc *doc = NULL;
+	yyjson_mut_val *root;
+	yyjson_mut_val *pkg_arr;
+	yyjson_mut_val *app_arr;
+	char *json_str = NULL;
+	size_t i;
+	bool ok;
+
+	if (!out_json) {
+		ret = -EINVAL;
+		goto out;
+	}
+	*out_json = NULL;
+
+	doc = yyjson_mut_doc_new(NULL);
+	if (!doc) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	root = yyjson_mut_obj(doc);
+	pkg_arr = yyjson_mut_arr(doc);
+	app_arr = yyjson_mut_arr(doc);
+	if (!root || !pkg_arr || !app_arr) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	yyjson_mut_doc_set_root(doc, root);
+	ok = yyjson_mut_obj_add_strcpy(doc, root, "scope",
+				      rime_scope_name(scope));
+	if (!ok) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	for (i = 0; i < n_pkgs; i++) {
+		yyjson_mut_val *pobj = yyjson_mut_obj(doc);
+
+		if (!pobj) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		ok = yyjson_mut_obj_add_strcpy(doc, pobj, "store_id",
+					       pkgs[i].store_id);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, pobj, "name",
+						     pkgs[i].name);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, pobj,
+						     "upstream_version",
+						     pkgs[i].upstream_version);
+		ok = ok && yyjson_mut_obj_add_sint(doc, pobj, "revision",
+						    pkgs[i].revision);
+		ok = ok && yyjson_mut_obj_add_bool(doc, pobj,
+						   "installed_on_request",
+						   pkgs[i].installed_on_request);
+		ok = ok && yyjson_mut_arr_add_val(pkg_arr, pobj);
+		if (!ok) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
+	for (i = 0; i < n_apps; i++) {
+		yyjson_mut_val *aobj = yyjson_mut_obj(doc);
+
+		if (!aobj) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		ok = yyjson_mut_obj_add_strcpy(doc, aobj, "token",
+					       apps[i].token);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, aobj, "install_type",
+						     apps[i].install_type);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, aobj,
+						     "upstream_version",
+						     apps[i].upstream_version);
+		ok = ok && yyjson_mut_obj_add_strcpy(doc, aobj, "target_path",
+						     apps[i].target_path);
+		ok = ok && json_add_str_or_null(doc, aobj, "bundle_id",
+						 apps[i].bundle_id);
+		ok = ok && yyjson_mut_arr_add_val(app_arr, aobj);
+		if (!ok) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
+	ok = yyjson_mut_obj_add_val(doc, root, "packages", pkg_arr);
+	ok = ok && yyjson_mut_obj_add_val(doc, root, "apps", app_arr);
+	if (!ok) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	json_str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+	if (!json_str) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	*out_json = json_str;
+	json_str = NULL;
+out:
+	free(json_str);
+	yyjson_mut_doc_free(doc);
+	return ret;
+}
+
 static int cmd_list(int argc, char **argv, FILE *out, FILE *err)
 {
 	int ret = 0;
@@ -476,6 +588,8 @@ static int cmd_list(int argc, char **argv, FILE *out, FILE *err)
 	struct rime_db_app *apps = NULL;
 	size_t n_apps = 0;
 	size_t i;
+	char *json_str = NULL;
+	bool report_error = false;
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 0, &n_pos, err);
 	if (ret < 0)
@@ -507,90 +621,27 @@ static int cmd_list(int argc, char **argv, FILE *out, FILE *err)
 		goto out;
 	} else {
 		ret = rime_db_list_packages(db, &pkgs, &n_pkgs);
-		if (ret < 0)
-			goto out_log;
+		if (ret < 0) {
+			report_error = true;
+			goto out_free;
+		}
 		ret = rime_db_list_apps(db, &apps, &n_apps);
-		if (ret < 0)
-			goto out_log;
+		if (ret < 0) {
+			report_error = true;
+			goto out_free;
+		}
 	}
 
 	if (opts.json) {
-		yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-		yyjson_mut_val *root;
-		yyjson_mut_val *pkg_arr;
-		yyjson_mut_val *app_arr;
-		char *json_str = NULL;
-
-		if (!doc) {
-			ret = -ENOMEM;
-			goto out_log;
-		}
-		root = yyjson_mut_obj(doc);
-		pkg_arr = yyjson_mut_arr(doc);
-		app_arr = yyjson_mut_arr(doc);
-		if (!root || !pkg_arr || !app_arr) {
-			yyjson_mut_doc_free(doc);
-			ret = -ENOMEM;
-			goto out_log;
-		}
-
-		yyjson_mut_doc_set_root(doc, root);
-		yyjson_mut_obj_add_str(doc, root, "scope",
-				       rime_scope_name(opts.scope));
-
-		for (i = 0; i < n_pkgs; i++) {
-			yyjson_mut_val *pobj = yyjson_mut_obj(doc);
-
-			if (!pobj) {
-				yyjson_mut_doc_free(doc);
-				ret = -ENOMEM;
-				goto out_log;
-			}
-			yyjson_mut_obj_add_str(doc, pobj, "store_id",
-					       pkgs[i].store_id);
-			yyjson_mut_obj_add_str(doc, pobj, "name", pkgs[i].name);
-			yyjson_mut_obj_add_str(doc, pobj, "upstream_version",
-					       pkgs[i].upstream_version);
-			yyjson_mut_obj_add_sint(doc, pobj, "revision",
-						pkgs[i].revision);
-			yyjson_mut_obj_add_bool(doc, pobj,
-						"installed_on_request",
-						pkgs[i].installed_on_request);
-			yyjson_mut_arr_add_val(pkg_arr, pobj);
-		}
-
-		for (i = 0; i < n_apps; i++) {
-			yyjson_mut_val *aobj = yyjson_mut_obj(doc);
-
-			if (!aobj) {
-				yyjson_mut_doc_free(doc);
-				ret = -ENOMEM;
-				goto out_log;
-			}
-			yyjson_mut_obj_add_str(doc, aobj, "token",
-					       apps[i].token);
-			yyjson_mut_obj_add_str(doc, aobj, "install_type",
-					       apps[i].install_type);
-			yyjson_mut_obj_add_str(doc, aobj, "upstream_version",
-					       apps[i].upstream_version);
-			yyjson_mut_obj_add_str(doc, aobj, "target_path",
-					       apps[i].target_path);
-			json_add_str_or_null(doc, aobj, "bundle_id",
-					     apps[i].bundle_id);
-			yyjson_mut_arr_add_val(app_arr, aobj);
-		}
-
-		yyjson_mut_obj_add_val(doc, root, "packages", pkg_arr);
-		yyjson_mut_obj_add_val(doc, root, "apps", app_arr);
-
-		json_str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
-		yyjson_mut_doc_free(doc);
-		if (!json_str) {
-			ret = -ENOMEM;
-			goto out_log;
+		ret = build_list_json(opts.scope, pkgs, n_pkgs, apps, n_apps,
+				      &json_str);
+		if (ret < 0) {
+			report_error = true;
+			goto out_free;
 		}
 		fprintf(out, "%s\n", json_str);
 		free(json_str);
+		json_str = NULL;
 	} else {
 		fprintf(out, "Scope: %s\n", rime_scope_name(opts.scope));
 		fprintf(out, "Packages (%zu):\n", n_pkgs);
@@ -611,19 +662,15 @@ static int cmd_list(int argc, char **argv, FILE *out, FILE *err)
 		}
 	}
 
-	if (ret < 0)
-		goto out_log;
-
 out_free:
+	if (report_error)
+		fprintf(err, "rime: list failed: %s\n", strerror(-ret));
+	free(json_str);
 	rime_db_app_list_free(apps, n_apps);
 	rime_db_package_list_free(pkgs, n_pkgs);
 	rime_db_close(db);
 out:
 	return ret;
-
-out_log:
-	fprintf(err, "rime: list failed: %s\n", strerror(-ret));
-	goto out_free;
 }
 
 static int cmd_info(int argc, char **argv, FILE *out, FILE *err)

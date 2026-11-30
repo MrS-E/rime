@@ -66,7 +66,7 @@ static int test_cli_roundtrip(const char *tmp_root)
 		"upstream_version = \"0.26.1\"\n"
 		"revision = 2\n"
 		"license = \"MIT OR Apache-2.0\"\n"
-		"description = \"Cat clone with wings\"\n"
+		"description = \"Cat\\u0001 clone with wings\"\n"
 		"homepage = \"https://github.com/sharkdp/bat\"\n"
 		"\n"
 		"[source]\n"
@@ -109,6 +109,7 @@ static int test_cli_roundtrip(const char *tmp_root)
 	CHECK(strcmp(r1.package.upstream_version, "0.26.1") == 0);
 	CHECK(r1.package.revision == 2);
 	CHECK(strcmp(r1.package.license, "MIT OR Apache-2.0") == 0);
+	CHECK(r1.package.description[3] == '\001');
 	CHECK(strcmp(r1.source.sha256,
 		     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0);
 	CHECK(r1.u.cli.deps.build.count == 1);
@@ -120,6 +121,7 @@ static int test_cli_roundtrip(const char *tmp_root)
 	CHECK(r1.u.cli.outputs.bins.count == 1);
 
 	CHECK(rime_recipe_serialize(&r1, &ser1, &len1, err, sizeof(err)) == 0);
+	CHECK(strstr(ser1, "description = \"Cat\\u0001 clone with wings\"") != NULL);
 	CHECK(len1 == strlen(ser1));
 	CHECK(rime_recipe_load_string(ser1, &r2, err, sizeof(err)) == 0);
 	CHECK(rime_recipe_serialize(&r2, &ser2, &len2, err, sizeof(err)) == 0);
@@ -334,6 +336,18 @@ static int test_invalid_recipes(const char *tmp_root)
 		"[source]\nurl=\"https://e.com/a.dmg\"\nsha256=\"0000000000000000000000000000000000000000000000000000000000000000\"\n"
 		"[cask]\ninstall_type=\"app\"\nartifact=\"A.app\"\npkgutil_ids=[\"org.a.pkg\"]\n",
 		"pkgutil on app") == 0);
+	CHECK(assert_invalid_toml(
+		"[package]\nname=\"a\"\nkind=\"cask\"\nupstream_version=\"1.0\"\n"
+		"[source]\nurl=\"https://e.com/a.pkg\"\nsha256=\"0000000000000000000000000000000000000000000000000000000000000000\"\n"
+		"[cask]\ninstall_type=\"pkg\"\nartifact=\"A.pkg\"\npkgutil_ids=[\"org.a.pkg\"]\n"
+		"[cask.uninstall]\npkgutil=[\"org.a.pkg\"]\n",
+		"duplicate cask uninstall pkgutil") == 0);
+	CHECK(assert_invalid_toml(
+		"[package]\nname=\"a\"\nkind=\"cask\"\nupstream_version=\"1.0\"\n"
+		"[source]\nurl=\"https://e.com/a.pkg\"\nsha256=\"0000000000000000000000000000000000000000000000000000000000000000\"\n"
+		"[cask]\ninstall_type=\"pkg\"\nartifact=\"A.pkg\"\ndelete=[\"/Library/A\"]\n"
+		"[cask.uninstall]\ndelete=[\"/Library/A\"]\n",
+		"duplicate cask uninstall delete") == 0);
 
 	/* Embedded NUL byte in file */
 	snprintf(nul_path, sizeof(nul_path), "%s/nul.toml", tmp_root);
