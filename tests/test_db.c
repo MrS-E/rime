@@ -387,6 +387,45 @@ static int test_opposite_scope_unreadable(const char *tmp_root)
 
 	/* Unreadable chmod 000 DB must fail closed for non-root callers */
 	if (geteuid() != 0) {
+		sqlite3 *wal_raw = NULL;
+		char wal_global[PATH_MAX];
+		struct rime_paths wal_paths;
+
+		/*
+		 * Normal rime DB (DELETE journal mode) leaves no -wal/-shm
+		 * sidefiles and must remain readable read-only when var/ is
+		 * unwritable (simulating root-owned /opt/rime/var).
+		 */
+		snprintf(wal_path, sizeof(wal_path), "%s-wal",
+			 global_paths.db_path);
+		snprintf(shm_path, sizeof(shm_path), "%s-shm",
+			 global_paths.db_path);
+		CHECK(lstat(wal_path, &st) < 0 && errno == ENOENT);
+		CHECK(lstat(shm_path, &st) < 0 && errno == ENOENT);
+
+		CHECK(chmod(global_paths.db_path, 0444) == 0);
+		chmod_applied = true;
+		CHECK(chmod(global_paths.var_dir, 0555) == 0);
+		dir_chmod_applied = true;
+		CHECK(rime_db_open_opposite(&opp, RIME_SCOPE_USER) == 0);
+		CHECK(opp != NULL);
+		rime_db_close(opp);
+		opp = NULL;
+		CHECK(rime_db_check_opposite_bundle_id(RIME_SCOPE_USER,
+						       "org.mozilla.firefox",
+						       &conflict, &found) == 0);
+		CHECK(found);
+		rime_db_app_free(&conflict);
+		found = false;
+		CHECK(rime_db_check_opposite_bundle_id(RIME_SCOPE_USER,
+						       "org.example.Other",
+						       &conflict, &found) == 0);
+		CHECK(!found);
+		CHECK(chmod(global_paths.var_dir, 0755) == 0);
+		dir_chmod_applied = false;
+		CHECK(chmod(global_paths.db_path, 0644) == 0);
+		chmod_applied = false;
+
 		CHECK(chmod(global_paths.db_path, 0000) == 0);
 		chmod_applied = true;
 		CHECK(rime_db_open_opposite(&opp, RIME_SCOPE_USER) < 0);
@@ -399,23 +438,34 @@ static int test_opposite_scope_unreadable(const char *tmp_root)
 		chmod_applied = false;
 
 		/*
-		 * WAL DB with absent -wal/-shm sidefiles inside an unwritable
-		 * var/ directory must fail closed with -EACCES rather than
-		 * treating the opposite scope as empty.
+		 * Legacy WAL DB with absent -wal/-shm sidefiles inside an
+		 * unwritable var/ directory must still fail closed with -EACCES.
 		 */
+		snprintf(wal_global, sizeof(wal_global), "%s/wal_global",
+			 tmp_root);
+		CHECK(setenv("RIME_GLOBAL_ROOT", wal_global, 1) == 0);
+		CHECK(rime_paths_init(&wal_paths, RIME_SCOPE_GLOBAL) == 0);
+		CHECK(rime_fs_mkdir_p(wal_paths.var_dir, 0755) == 0);
+		CHECK(sqlite3_open(wal_paths.db_path, &wal_raw) == SQLITE_OK);
+		CHECK(sqlite3_exec(wal_raw,
+				   "PRAGMA journal_mode=WAL;"
+				   "CREATE TABLE t(x INT);"
+				   "INSERT INTO t VALUES(1);",
+				   NULL, NULL, NULL) == SQLITE_OK);
+		sqlite3_close(wal_raw);
+		wal_raw = NULL;
+
 		snprintf(wal_path, sizeof(wal_path), "%s-wal",
-			 global_paths.db_path);
+			 wal_paths.db_path);
 		snprintf(shm_path, sizeof(shm_path), "%s-shm",
-			 global_paths.db_path);
+			 wal_paths.db_path);
 		(void)unlink(wal_path);
 		(void)unlink(shm_path);
 		CHECK(lstat(wal_path, &st) < 0 && errno == ENOENT);
 		CHECK(lstat(shm_path, &st) < 0 && errno == ENOENT);
 
-		CHECK(chmod(global_paths.db_path, 0444) == 0);
-		chmod_applied = true;
-		CHECK(chmod(global_paths.var_dir, 0555) == 0);
-		dir_chmod_applied = true;
+		CHECK(chmod(wal_paths.db_path, 0444) == 0);
+		CHECK(chmod(wal_paths.var_dir, 0555) == 0);
 		CHECK(rime_db_open_opposite(&opp, RIME_SCOPE_USER) == -EACCES);
 		CHECK(opp == NULL);
 		CHECK(rime_db_check_opposite_bundle_id(RIME_SCOPE_USER,
@@ -423,10 +473,10 @@ static int test_opposite_scope_unreadable(const char *tmp_root)
 						       &conflict,
 						       &found) == -EACCES);
 		CHECK(!found);
-		CHECK(chmod(global_paths.var_dir, 0755) == 0);
-		dir_chmod_applied = false;
-		CHECK(chmod(global_paths.db_path, 0644) == 0);
-		chmod_applied = false;
+		(void)chmod(wal_paths.var_dir, 0755);
+		(void)chmod(wal_paths.db_path, 0644);
+		CHECK(setenv("RIME_GLOBAL_ROOT", global_root, 1) == 0);
+		CHECK(rime_paths_init(&global_paths, RIME_SCOPE_GLOBAL) == 0);
 	}
 
 	/* Corrupt non-SQLite DB file must fail closed even as root */

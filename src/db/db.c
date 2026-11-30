@@ -395,7 +395,7 @@ int rime_db_open(struct rime_db **out, const char *db_path, bool read_only)
 			goto out_close;
 		}
 	} else {
-		ret = exec_sql_do(db, "PRAGMA journal_mode = WAL;");
+		ret = exec_sql_do(db, "PRAGMA journal_mode = DELETE;");
 		if (ret < 0)
 			goto out_close;
 
