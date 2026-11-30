@@ -429,17 +429,31 @@ static int test_cask_lifecycle_quarantine_and_cross_scope(const char *tmp_root)
 	}
 	CHECK(rime_fs_exists(user_app, &exists) == 0 && !exists);
 
-	/* 4. Unwritable WAL opposite DB (no -wal/-shm) must fail closed even with --force */
+	/* 4. Unwritable global var/ with absent sidefiles must remain readable read-only */
 	if (geteuid() != 0) {
-		const char *const argv[] = {
-			RIME_BIN_PATH, "install", rec_v1, "--force", NULL
-		};
+		char other_src[PATH_MAX];
+		char other_zip[PATH_MAX];
+		char other_rec[PATH_MAX];
+		char other_sha[RIME_SHA256_HEX_LEN + 1];
+		char other_app[PATH_MAX];
+
+		snprintf(other_src, sizeof(other_src), "%s/other_src", tmp_root);
+		snprintf(other_zip, sizeof(other_zip), "%s/other.zip", tmp_root);
+		snprintf(other_rec, sizeof(other_rec), "%s/other.toml", tmp_root);
+		snprintf(other_app, sizeof(other_app), "%s/OtherApp.app",
+			 user_paths.apps_dir);
+		CHECK(build_app_dir_fixture(other_src, "OtherApp.app",
+					    "com.example.OtherApp", "1.0.0",
+					    "10", false) == 0);
+		CHECK(create_zip_from_dir(other_src, other_zip, other_sha) == 0);
+		CHECK(write_app_recipe(other_rec, "otherapp", "1.0.0",
+				       "OtherApp.app", other_zip, other_sha,
+				       false) == 0);
+
 		snprintf(global_wal, sizeof(global_wal), "%s-wal",
 			 global_paths.db_path);
 		snprintf(global_shm, sizeof(global_shm), "%s-shm",
 			 global_paths.db_path);
-		(void)unlink(global_wal);
-		(void)unlink(global_shm);
 		CHECK(lstat(global_wal, &st) < 0 && errno == ENOENT);
 		CHECK(lstat(global_shm, &st) < 0 && errno == ENOENT);
 		CHECK(chmod(global_paths.db_path, 0444) == 0);
@@ -447,12 +461,42 @@ static int test_cask_lifecycle_quarantine_and_cross_scope(const char *tmp_root)
 		CHECK(chmod(global_paths.var_dir, 0555) == 0);
 		dir_chmod = true;
 
-		CHECK(run_rime(argv, user_root, global_root, fake_home,
-			       &res) == 0);
-		CHECK(res.exit_code == 1);
-		CHECK(strstr(res.stderr_buf, "WAL") != NULL);
-		rime_proc_result_free(&res);
+		/* Non-conflicting user install succeeds without sudo */
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", other_rec, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			rime_proc_result_free(&res);
+		}
+		CHECK(rime_fs_exists(other_app, &exists) == 0 && exists);
+
+		/* Conflicting user install still blocks against global DB */
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", rec_v1, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 1);
+			CHECK(strstr(res.stderr_buf,
+				     "com.example.TestApp") != NULL);
+			CHECK(strstr(res.stderr_buf, "global scope") != NULL);
+			rime_proc_result_free(&res);
+		}
 		CHECK(rime_fs_exists(user_app, &exists) == 0 && !exists);
+
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "remove", "otherapp", NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			rime_proc_result_free(&res);
+		}
 
 		CHECK(chmod(global_paths.var_dir, 0755) == 0);
 		dir_chmod = false;
@@ -901,6 +945,614 @@ out:
 	return ret;
 }
 
+static int write_app_recipe_bins2(const char *recipe_path, const char *token,
+				  const char *version, const char *artifact,
+				  const char *archive_path, const char *sha256,
+				  const char *bin1, const char *bin2)
+{
+	int ret = 0;
+	char toml[2048];
+	int n;
+
+	if (bin2) {
+		n = snprintf(toml, sizeof(toml),
+			     "[package]\n"
+			     "name = \"%s\"\n"
+			     "kind = \"cask\"\n"
+			     "upstream_version = \"%s\"\n"
+			     "revision = 1\n\n"
+			     "[source]\n"
+			     "url = \"file://%s\"\n"
+			     "sha256 = \"%s\"\n\n"
+			     "[cask]\n"
+			     "install_type = \"app\"\n"
+			     "artifact = \"%s\"\n"
+			     "binaries = [\"%s\", \"%s\"]\n",
+			     token, version, archive_path, sha256,
+			     artifact, bin1, bin2);
+	} else {
+		n = snprintf(toml, sizeof(toml),
+			     "[package]\n"
+			     "name = \"%s\"\n"
+			     "kind = \"cask\"\n"
+			     "upstream_version = \"%s\"\n"
+			     "revision = 1\n\n"
+			     "[source]\n"
+			     "url = \"file://%s\"\n"
+			     "sha256 = \"%s\"\n\n"
+			     "[cask]\n"
+			     "install_type = \"app\"\n"
+			     "artifact = \"%s\"\n"
+			     "binaries = [\"%s\"]\n",
+			     token, version, archive_path, sha256,
+			     artifact, bin1);
+	}
+
+	if (n < 0 || (size_t)n >= sizeof(toml)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	ret = rime_fs_write_file_atomic(recipe_path, toml, (size_t)n, 0644);
+out:
+	return ret;
+}
+
+static int test_cask_fixes_rollback_tar_pkgutil_and_global_zap(
+	const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char fake_home[PATH_MAX];
+	struct rime_paths user_paths;
+	struct rime_paths global_paths;
+	struct rime_proc_result res = { 0 };
+	struct rime_plist_info pinfo = { 0 };
+	yyjson_doc *doc = NULL;
+	yyjson_val *root_json;
+	yyjson_val *apps_arr;
+	yyjson_val *item;
+	char err[256];
+	char resolved[PATH_MAX];
+	bool exists = false;
+
+	snprintf(user_root, sizeof(user_root), "%s/fix_user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/fix_global", tmp_root);
+	snprintf(fake_home, sizeof(fake_home), "%s/fix_home", tmp_root);
+	CHECK(rime_fs_mkdir_p(fake_home, 0755) == 0);
+	CHECK(setenv("RIME_USER_ROOT", user_root, 1) == 0);
+	CHECK(setenv("RIME_GLOBAL_ROOT", global_root, 1) == 0);
+	CHECK(setenv("HOME", fake_home, 1) == 0);
+	CHECK(rime_paths_init(&user_paths, RIME_SCOPE_USER) == 0);
+	CHECK(rime_paths_init(&global_paths, RIME_SCOPE_GLOBAL) == 0);
+	CHECK(rime_paths_ensure_dirs(&global_paths) == 0);
+
+	/* 1. pkgutil plist parser and volume + install-location path resolver */
+	{
+		static const char pkg_plist[] =
+			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+			"<plist version=\"1.0\"><dict>\n"
+			"<key>install-location</key><string>Applications</string>\n"
+			"<key>volume</key><string>/</string>\n"
+			"</dict></plist>\n";
+		char vol[PATH_MAX];
+		char loc[PATH_MAX];
+		char pkg_root[PATH_MAX];
+		char pkg_apps[PATH_MAX];
+		char pkg_lib[PATH_MAX];
+		char pkg_outside[PATH_MAX];
+		char pkg_sym[PATH_MAX];
+		char real_pkg_root[PATH_MAX];
+		char expected[PATH_MAX];
+
+		CHECK(rime_plist_parse_pkgutil_info(pkg_plist,
+						    sizeof(pkg_plist) - 1,
+						    vol, sizeof(vol),
+						    loc, sizeof(loc),
+						    err, sizeof(err)) == 0);
+		CHECK(strcmp(vol, "/") == 0);
+		CHECK(strcmp(loc, "Applications") == 0);
+
+		snprintf(pkg_root, sizeof(pkg_root), "%s/pkg_root", tmp_root);
+		snprintf(pkg_apps, sizeof(pkg_apps), "%s/Applications",
+			 pkg_root);
+		snprintf(pkg_lib, sizeof(pkg_lib),
+			 "%s/Library/Application Support/Vendor", pkg_root);
+		snprintf(pkg_outside, sizeof(pkg_outside), "%s/pkg_outside",
+			 tmp_root);
+		snprintf(pkg_sym, sizeof(pkg_sym), "%s/EscapeLink", pkg_apps);
+		CHECK(rime_fs_mkdir_p(pkg_apps, 0755) == 0);
+		CHECK(rime_fs_mkdir_p(pkg_lib, 0755) == 0);
+		CHECK(rime_fs_mkdir_p(pkg_outside, 0755) == 0);
+		CHECK(rime_fs_symlink_atomic(pkg_outside, pkg_sym) == 0);
+		CHECK(realpath(pkg_root, real_pkg_root) != NULL);
+
+		/* volume + location + file joins under Applications, NOT /Library */
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      vol, loc,
+			      "Tailscale.app/Contents/MacOS/Tailscale",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == 0);
+		snprintf(expected, sizeof(expected),
+			 "%s/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+			 real_pkg_root);
+		CHECK(strcmp(resolved, expected) == 0);
+
+		/* Line starting with Library/ under location=Applications stays inside Applications */
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      vol, loc, "Library/extra.dat",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == 0);
+		snprintf(expected, sizeof(expected),
+			 "%s/Applications/Library/extra.dat", real_pkg_root);
+		CHECK(strcmp(resolved, expected) == 0);
+
+		/* Empty / root location resolves into safe Library subtree */
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "/",
+			      "Library/Application Support/Vendor/data.plist",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == 0);
+		snprintf(expected, sizeof(expected),
+			 "%s/Library/Application Support/Vendor/data.plist",
+			 real_pkg_root);
+		CHECK(strcmp(resolved, expected) == 0);
+
+		/* Untrusted volume, location, traversal, and symlinked ancestor fail */
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/Volumes/Other", "Applications",
+			      "Foo.app/Contents/Info.plist",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "etc", "sudoers",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "usr/local", "bin/tool",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Library/Frameworks", "Foo.framework/Foo",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Applications", "../../etc/passwd",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Applications", "/etc/passwd",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+		CHECK(rime_cask_resolve_pkgutil_path(
+			      "/", "Applications", "EscapeLink/secret.txt",
+			      pkg_root, resolved, sizeof(resolved),
+			      err, sizeof(err)) == -EPERM);
+	}
+
+	/* 2. Global-scope zap/delete validation fails closed on system/other-user/aliases */
+	{
+		char sym_app[PATH_MAX];
+		char sym_etc[PATH_MAX];
+		char outside_dir[PATH_MAX];
+		char lib_sup[PATH_MAX];
+
+		snprintf(outside_dir, sizeof(outside_dir), "%s/g_outside",
+			 tmp_root);
+		snprintf(sym_app, sizeof(sym_app), "%s/SymlinkOut",
+			 global_paths.apps_dir);
+		snprintf(lib_sup, sizeof(lib_sup),
+			 "%s/Library/Application Support", fake_home);
+		snprintf(sym_etc, sizeof(sym_etc), "%s/SymEtc", lib_sup);
+		CHECK(rime_fs_mkdir_p(outside_dir, 0755) == 0);
+		CHECK(rime_fs_mkdir_p(lib_sup, 0755) == 0);
+		CHECK(rime_fs_symlink_atomic(outside_dir, sym_app) == 0);
+		CHECK(rime_fs_symlink_atomic("/etc", sym_etc) == 0);
+
+		CHECK(rime_cask_validate_zap_path(&global_paths, "/private/etc",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/private/etc/sudoers",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths, "/etc/sudoers",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths, "/private/var",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/private/var/db/auth.db",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/private/tmp/evil",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths, "/usr/local",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/usr/local/bin/tool",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/usr/lib/libSystem.B.dylib",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/opt/homebrew",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/opt/homebrew/bin/brew",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/Library/Frameworks",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(
+			      &global_paths,
+			      "/Library/Frameworks/Foo.framework",
+			      resolved, sizeof(resolved),
+			      err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(
+			      &global_paths,
+			      "/Library/Preferences/com.apple.dock.plist",
+			      resolved, sizeof(resolved),
+			      err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(&global_paths,
+						  "/Users/otheruser",
+						  resolved, sizeof(resolved),
+						  err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(
+			      &global_paths,
+			      "/Users/otheruser/Library/Caches/Foo",
+			      resolved, sizeof(resolved),
+			      err, sizeof(err)) < 0);
+		CHECK(rime_cask_validate_zap_path(
+			      &global_paths,
+			      "~/Library/Application Support/SymEtc/sudoers",
+			      resolved, sizeof(resolved),
+			      err, sizeof(err)) < 0);
+		{
+			char escape_global_app[PATH_MAX];
+
+			snprintf(escape_global_app, sizeof(escape_global_app),
+				 "%s/SymlinkOut/keep.txt",
+				 global_paths.apps_dir);
+			CHECK(rime_cask_validate_zap_path(
+				      &global_paths, escape_global_app,
+				      resolved, sizeof(resolved),
+				      err, sizeof(err)) < 0);
+		}
+		CHECK(rime_cask_validate_zap_path(
+			      &global_paths,
+			      "/Library/Application Support/ValidGlobalApp",
+			      resolved, sizeof(resolved),
+			      err, sizeof(err)) == 0);
+		CHECK(rime_cask_validate_zap_path(
+			      &global_paths,
+			      "~/Library/Application Support/ValidGlobalApp",
+			      resolved, sizeof(resolved),
+			      err, sizeof(err)) == 0);
+	}
+
+	/* 3. Artifact-rename upgrade must not overwrite unmanaged destination */
+	{
+		char src1[PATH_MAX];
+		char src2[PATH_MAX];
+		char zip1[PATH_MAX];
+		char zip2[PATH_MAX];
+		char rec1[PATH_MAX];
+		char rec2[PATH_MAX];
+		char sha1[RIME_SHA256_HEX_LEN + 1];
+		char sha2[RIME_SHA256_HEX_LEN + 1];
+		char old_app[PATH_MAX];
+		char new_app[PATH_MAX];
+		char unm_marker[PATH_MAX];
+
+		snprintf(src1, sizeof(src1), "%s/ren_src1", tmp_root);
+		snprintf(src2, sizeof(src2), "%s/ren_src2", tmp_root);
+		snprintf(zip1, sizeof(zip1), "%s/ren1.zip", tmp_root);
+		snprintf(zip2, sizeof(zip2), "%s/ren2.zip", tmp_root);
+		snprintf(rec1, sizeof(rec1), "%s/ren1.toml", tmp_root);
+		snprintf(rec2, sizeof(rec2), "%s/ren2.toml", tmp_root);
+		snprintf(old_app, sizeof(old_app), "%s/OldName.app",
+			 user_paths.apps_dir);
+		snprintf(new_app, sizeof(new_app), "%s/NewName.app",
+			 user_paths.apps_dir);
+		snprintf(unm_marker, sizeof(unm_marker), "%s/marker.txt",
+			 new_app);
+
+		CHECK(build_app_dir_fixture(src1, "OldName.app",
+					    "com.example.RenameApp", "1.0.0",
+					    "10", false) == 0);
+		CHECK(create_zip_from_dir(src1, zip1, sha1) == 0);
+		CHECK(write_app_recipe(rec1, "renameapp", "1.0.0", "OldName.app",
+				       zip1, sha1, false) == 0);
+
+		CHECK(build_app_dir_fixture(src2, "NewName.app",
+					    "com.example.RenameApp", "2.0.0",
+					    "20", false) == 0);
+		CHECK(create_zip_from_dir(src2, zip2, sha2) == 0);
+		CHECK(write_app_recipe(rec2, "renameapp", "2.0.0", "NewName.app",
+				       zip2, sha2, false) == 0);
+
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", rec1, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			rime_proc_result_free(&res);
+		}
+		CHECK(rime_fs_write_file_atomic(unm_marker, "keep", 4,
+						0644) == 0);
+
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", rec2, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 1);
+			CHECK(strstr(res.stderr_buf, "already exists") != NULL);
+			rime_proc_result_free(&res);
+		}
+		CHECK(rime_fs_exists(unm_marker, &exists) == 0 && exists);
+		CHECK(rime_fs_exists(old_app, &exists) == 0 && exists);
+
+		CHECK(rime_fs_rm_rf(new_app) == 0);
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", rec2, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			rime_proc_result_free(&res);
+		}
+		CHECK(rime_fs_exists(new_app, &exists) == 0 && exists);
+		CHECK(rime_fs_exists(old_app, &exists) == 0 && !exists);
+	}
+
+	/* 4. Mid-install rollback restores old bundle, bin symlink, and DB row */
+	{
+		char src1[PATH_MAX];
+		char src2[PATH_MAX];
+		char zip1[PATH_MAX];
+		char zip2[PATH_MAX];
+		char rec1[PATH_MAX];
+		char rec2[PATH_MAX];
+		char sha1[RIME_SHA256_HEX_LEN + 1];
+		char sha2[RIME_SHA256_HEX_LEN + 1];
+		char app_dest[PATH_MAX];
+		char bin1_path[PATH_MAX];
+		char bin2_path[PATH_MAX];
+		char link_target[PATH_MAX];
+		ssize_t rlen;
+		DIR *dir;
+		struct dirent *ent;
+
+		snprintf(src1, sizeof(src1), "%s/rb_src1", tmp_root);
+		snprintf(src2, sizeof(src2), "%s/rb_src2", tmp_root);
+		snprintf(zip1, sizeof(zip1), "%s/rb1.zip", tmp_root);
+		snprintf(zip2, sizeof(zip2), "%s/rb2.zip", tmp_root);
+		snprintf(rec1, sizeof(rec1), "%s/rb1.toml", tmp_root);
+		snprintf(rec2, sizeof(rec2), "%s/rb2.toml", tmp_root);
+		snprintf(app_dest, sizeof(app_dest), "%s/RbApp.app",
+			 user_paths.apps_dir);
+		snprintf(bin1_path, sizeof(bin1_path), "%s/testcli",
+			 user_paths.bin_dir);
+		snprintf(bin2_path, sizeof(bin2_path), "%s/othercli",
+			 user_paths.bin_dir);
+
+		CHECK(build_app_dir_fixture(src1, "RbApp.app",
+					    "com.example.RbApp", "1.0.0",
+					    "10", false) == 0);
+		CHECK(create_zip_from_dir(src1, zip1, sha1) == 0);
+		CHECK(write_app_recipe_bins2(rec1, "rbapp", "1.0.0",
+					     "RbApp.app", zip1, sha1,
+					     "Contents/MacOS/testcli",
+					     NULL) == 0);
+
+		CHECK(build_app_dir_fixture(src2, "RbApp.app",
+					    "com.example.RbApp", "2.0.0",
+					    "20", false) == 0);
+		{
+			char other_bin[PATH_MAX];
+			static const char sc[] = "#!/bin/sh\necho other\n";
+
+			snprintf(other_bin, sizeof(other_bin),
+				 "%s/RbApp.app/Contents/MacOS/othercli", src2);
+			CHECK(rime_fs_write_file_atomic(other_bin, sc,
+							sizeof(sc) - 1,
+							0755) == 0);
+		}
+		CHECK(create_zip_from_dir(src2, zip2, sha2) == 0);
+		CHECK(write_app_recipe_bins2(rec2, "rbapp", "2.0.0",
+					     "RbApp.app", zip2, sha2,
+					     "Contents/MacOS/testcli",
+					     "Contents/MacOS/othercli") == 0);
+
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", rec1, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			rime_proc_result_free(&res);
+		}
+
+		/* Pre-existing foreign symlink in bin_dir triggers rollback during v2.0.0 upgrade */
+		CHECK(rime_fs_symlink_atomic("/usr/bin/true", bin2_path) == 0);
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", rec2, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 1);
+			CHECK(strstr(res.stderr_buf, "already exists") != NULL);
+			rime_proc_result_free(&res);
+		}
+
+		/* Old bundle, testcli symlink, foreign othercli symlink, and DB row are intact */
+		CHECK(rime_plist_read_app(app_dest, &pinfo, err,
+					  sizeof(err)) == 0);
+		CHECK(strcmp(pinfo.short_version, "1.0.0") == 0);
+		rime_plist_info_free(&pinfo);
+
+		rlen = readlink(bin1_path, link_target,
+				sizeof(link_target) - 1);
+		CHECK(rlen > 0);
+		link_target[rlen] = '\0';
+		CHECK(strstr(link_target, "/RbApp.app/Contents/MacOS/testcli") !=
+		      NULL);
+
+		rlen = readlink(bin2_path, link_target,
+				sizeof(link_target) - 1);
+		CHECK(rlen > 0);
+		link_target[rlen] = '\0';
+		CHECK(strcmp(link_target, "/usr/bin/true") == 0);
+
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "outdated", "--json", NULL
+			};
+			bool found_rb = false;
+			size_t idx;
+
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			doc = yyjson_read(res.stdout_buf, res.stdout_len, 0);
+			CHECK(doc != NULL);
+			root_json = yyjson_doc_get_root(doc);
+			apps_arr = yyjson_obj_get(root_json, "apps");
+			for (idx = 0; idx < yyjson_arr_size(apps_arr); idx++) {
+				item = yyjson_arr_get(apps_arr, idx);
+				if (strcmp(yyjson_get_str(
+						   yyjson_obj_get(item,
+								  "token")),
+					   "rbapp") == 0) {
+					CHECK(strcmp(yyjson_get_str(
+							     yyjson_obj_get(
+								     item,
+								     "installed_upstream_version")),
+						     "1.0.0") == 0);
+					found_rb = true;
+					break;
+				}
+			}
+			CHECK(found_rb);
+			yyjson_doc_free(doc);
+			doc = NULL;
+			rime_proc_result_free(&res);
+		}
+
+		/* No leftover .rime-tmp-* or .rime-bak-* files */
+		dir = opendir(user_paths.apps_dir);
+		CHECK(dir != NULL);
+		while ((ent = readdir(dir)) != NULL)
+			CHECK(strncmp(ent->d_name, ".rime-", 6) != 0);
+		closedir(dir);
+		dir = opendir(user_paths.bin_dir);
+		CHECK(dir != NULL);
+		while ((ent = readdir(dir)) != NULL)
+			CHECK(strncmp(ent->d_name, ".rime-", 6) != 0);
+		closedir(dir);
+	}
+
+	/* 5. Cask checksum mismatch and .tar.gz staging smoke test */
+	{
+		char tar_src[PATH_MAX];
+		char tar_file[PATH_MAX];
+		char tar_rec_bad[PATH_MAX];
+		char tar_rec_ok[PATH_MAX];
+		char tar_sha[RIME_SHA256_HEX_LEN + 1];
+		char tar_app[PATH_MAX];
+		struct rime_proc_opts topts;
+		const char *const targv[] = {
+			"/usr/bin/tar", "-czf", tar_file, "-C", tar_src,
+			"TarApp.app", NULL
+		};
+
+		snprintf(tar_src, sizeof(tar_src), "%s/tar_src", tmp_root);
+		snprintf(tar_file, sizeof(tar_file), "%s/TarApp.tar.gz",
+			 tmp_root);
+		snprintf(tar_rec_bad, sizeof(tar_rec_bad),
+			 "%s/tarapp-bad.toml", tmp_root);
+		snprintf(tar_rec_ok, sizeof(tar_rec_ok),
+			 "%s/tarapp-ok.toml", tmp_root);
+		snprintf(tar_app, sizeof(tar_app), "%s/TarApp.app",
+			 user_paths.apps_dir);
+
+		CHECK(build_app_dir_fixture(tar_src, "TarApp.app",
+					    "com.example.TarApp", "1.4.0",
+					    "140", false) == 0);
+		memset(&topts, 0, sizeof(topts));
+		topts.argv = targv;
+		CHECK(rime_proc_run(&topts, &res) == 0);
+		CHECK(res.exit_code == 0);
+		rime_proc_result_free(&res);
+		CHECK(rime_sha256_file(tar_file, tar_sha) == 0);
+
+		CHECK(write_app_recipe(
+			      tar_rec_bad, "tarapp", "1.4.0", "TarApp.app",
+			      tar_file,
+			      "0000000000000000000000000000000000000000000000000000000000000000",
+			      false) == 0);
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", tar_rec_bad, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 1);
+			rime_proc_result_free(&res);
+		}
+		CHECK(rime_fs_exists(tar_app, &exists) == 0 && !exists);
+
+		CHECK(write_app_recipe(tar_rec_ok, "tarapp", "1.4.0",
+				       "TarApp.app", tar_file, tar_sha,
+				       false) == 0);
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "install", tar_rec_ok, NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			rime_proc_result_free(&res);
+		}
+		CHECK(rime_fs_exists(tar_app, &exists) == 0 && exists);
+		{
+			const char *const argv[] = {
+				RIME_BIN_PATH, "verify", "--json", NULL
+			};
+			CHECK(run_rime(argv, user_root, global_root, fake_home,
+				       &res) == 0);
+			CHECK(res.exit_code == 0);
+			rime_proc_result_free(&res);
+		}
+	}
+out:
+	(void)unsetenv("RIME_USER_ROOT");
+	(void)unsetenv("RIME_GLOBAL_ROOT");
+	(void)unsetenv("HOME");
+	yyjson_doc_free(doc);
+	rime_plist_info_free(&pinfo);
+	rime_proc_result_free(&res);
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -913,7 +1565,8 @@ int main(void)
 	}
 
 	if (test_cask_lifecycle_quarantine_and_cross_scope(tmp_root) < 0 ||
-	    test_pkg_rejection_and_security_guards(tmp_root) < 0) {
+	    test_pkg_rejection_and_security_guards(tmp_root) < 0 ||
+	    test_cask_fixes_rollback_tar_pkgutil_and_global_zap(tmp_root) < 0) {
 		ret = 1;
 	}
 

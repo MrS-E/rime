@@ -303,54 +303,156 @@ out:
 	return inside;
 }
 
-static int check_ancestor_not_escaped(const char *path, const char *boundary,
-				      char *err, size_t err_cap)
+static int canonicalize_with_deepest_ancestor(const char *path,
+					      char *out_canon, size_t out_cap,
+					      char *err, size_t err_cap)
 {
 	int ret = 0;
-	char cur[PATH_MAX];
-	char real_bound[PATH_MAX];
+	char anc[PATH_MAX];
 	char real_anc[PATH_MAX];
+	size_t path_len;
+	int n;
 
-	if (!realpath(boundary, real_bound))
+	if (!path || path[0] != '/' || !out_canon || out_cap == 0) {
+		ret = -EINVAL;
 		goto out;
+	}
 
-	if (strlen(path) >= sizeof(cur)) {
+	path_len = strlen(path);
+	if (path_len >= sizeof(anc)) {
 		ret = -ENAMETOOLONG;
 		goto out;
 	}
-	strcpy(cur, path);
+	strcpy(anc, path);
 
 	for (;;) {
-		char *slash = strrchr(cur, '/');
+		struct stat st;
+		size_t anc_len;
+		const char *suffix;
+		char *slash;
+		int rp_err;
 
-		if (!slash || slash == cur)
+		if (realpath(anc, real_anc)) {
+			anc_len = strlen(anc);
+			suffix = (strcmp(anc, "/") == 0 && path_len > 1) ?
+				 path : (path + anc_len);
+			if (strcmp(real_anc, "/") == 0)
+				n = snprintf(out_canon, out_cap, "%s",
+					     suffix[0] ? suffix : "/");
+			else
+				n = snprintf(out_canon, out_cap, "%s%s",
+					     real_anc, suffix);
+			if (n < 0 || (size_t)n >= out_cap)
+				ret = -ENAMETOOLONG;
 			break;
-		*slash = '\0';
+		}
 
-		if (realpath(cur, real_anc)) {
-			if (!is_under_prefix(real_anc, real_bound)) {
-				set_err(err, err_cap,
-					"unsafe symlink traversal in path '%s' (escapes '%s')",
-					path, boundary);
-				ret = -EPERM;
+		rp_err = errno;
+		if (rp_err != ENOENT && rp_err != ENOTDIR) {
+			ret = -rp_err;
+			set_err(err, err_cap,
+				"cannot resolve path '%s': %s",
+				path, strerror(-ret));
+			break;
+		}
+
+		if (lstat(anc, &st) == 0 && S_ISLNK(st.st_mode)) {
+			set_err(err, err_cap,
+				"refusing dangling symlink in path '%s'",
+				path);
+			ret = -EPERM;
+			break;
+		}
+
+		slash = strrchr(anc, '/');
+		if (!slash) {
+			ret = -EINVAL;
+			break;
+		}
+		if (slash == anc) {
+			if (anc[1] == '\0') {
+				ret = -ENOENT;
+				break;
 			}
-			break;
+			anc[1] = '\0';
+		} else {
+			*slash = '\0';
 		}
 	}
 out:
 	return ret;
 }
 
-static bool is_protected_path(const char *resolved, const char *home,
-			      const struct rime_paths *paths)
+static void canonicalize_best_effort(const char *path, char *out, size_t cap)
 {
-	static const char *const sys_exact[] = {
-		"/", "/System", "/usr", "/usr/bin", "/usr/lib", "/usr/sbin",
-		"/usr/libexec", "/usr/share", "/usr/include", "/bin", "/sbin",
-		"/etc", "/var", "/opt", "/Library", "/Applications", "/Users",
-		"/Volumes", "/private", "/tmp", "/Library/Application Support",
-		"/Library/Caches", "/Library/Preferences", "/Library/Logs",
-		"/Library/LaunchAgents", "/Library/LaunchDaemons", NULL
+	if (!path || path[0] == '\0') {
+		if (cap > 0)
+			out[0] = '\0';
+		goto out;
+	}
+	if (canonicalize_with_deepest_ancestor(path, out, cap, NULL, 0) < 0) {
+		if (strlen(path) < cap)
+			strcpy(out, path);
+		else if (cap > 0)
+			out[0] = '\0';
+	}
+out:
+	return;
+}
+
+static bool is_allowed_library_subpath(const char *lib_path)
+{
+	static const char *const allowed_subs[] = {
+		"/Library/Application Support/",
+		"/Library/Caches/",
+		"/Library/Preferences/",
+		"/Library/Logs/",
+		"/Library/LaunchAgents/",
+		"/Library/LaunchDaemons/",
+		"/Library/PrivilegedHelperTools/",
+		"/Library/PreferencePanes/",
+		"/Library/Screen Savers/",
+		"/Library/QuickLook/",
+		"/Library/Audio/Plug-Ins/",
+		"/Library/Internet Plug-Ins/",
+		NULL
+	};
+	bool allowed = false;
+	size_t i;
+
+	for (i = 0; allowed_subs[i]; i++) {
+		size_t plen = strlen(allowed_subs[i]);
+
+		if (strncmp(lib_path, allowed_subs[i], plen) == 0) {
+			const char *tail = lib_path + plen;
+
+			if (tail[0] == '\0')
+				break;
+			if (strcmp(tail, "Apple") == 0 ||
+			    strncmp(tail, "Apple/", 6) == 0 ||
+			    strncmp(tail, "com.apple.", 10) == 0)
+				break;
+			allowed = true;
+			break;
+		}
+	}
+
+	return allowed;
+}
+
+static bool is_protected_canonical_path(const char *canon,
+					const char *real_home,
+					const struct rime_paths *paths)
+{
+	static const char *const sys_trees[] = {
+		"/System", "/bin", "/sbin", "/usr", "/etc", "/private/etc",
+		"/var", "/private/var", "/opt", "/dev", "/cores",
+		"/Network", "/Volumes", NULL
+	};
+	static const char *const app_protected[] = {
+		"/Applications/Utilities", "/Applications/Safari.app",
+		"/Applications/App Store.app",
+		"/Applications/System Settings.app", NULL
 	};
 	static const char *const home_rel_exact[] = {
 		"Library", "Applications", "Desktop", "Documents", "Downloads",
@@ -360,25 +462,103 @@ static bool is_protected_path(const char *resolved, const char *home,
 		"Library/LaunchAgents", "Library/WebKit",
 		"Library/HTTPStorages", "Library/Cookies", NULL
 	};
+	char real_prefix[PATH_MAX] = { 0 };
+	char real_apps_dir[PATH_MAX] = { 0 };
+	char real_store_dir[PATH_MAX] = { 0 };
+	char real_var_dir[PATH_MAX] = { 0 };
+	char real_bin_dir[PATH_MAX] = { 0 };
+	char real_cache_dir[PATH_MAX] = { 0 };
 	bool prot = false;
+	bool in_test_tmp_root = false;
 	size_t i;
 
-	for (i = 0; sys_exact[i]; i++) {
-		if (strcmp(resolved, sys_exact[i]) == 0) {
+	if (!canon || canon[0] != '/') {
+		prot = true;
+		goto out;
+	}
+
+	if (paths) {
+		canonicalize_best_effort(paths->prefix, real_prefix,
+					 sizeof(real_prefix));
+		canonicalize_best_effort(paths->apps_dir, real_apps_dir,
+					 sizeof(real_apps_dir));
+		canonicalize_best_effort(paths->store_dir, real_store_dir,
+					 sizeof(real_store_dir));
+		canonicalize_best_effort(paths->var_dir, real_var_dir,
+					 sizeof(real_var_dir));
+		canonicalize_best_effort(paths->bin_dir, real_bin_dir,
+					 sizeof(real_bin_dir));
+		canonicalize_best_effort(paths->cache_dir, real_cache_dir,
+					 sizeof(real_cache_dir));
+	}
+
+	if (strcmp(canon, "/") == 0 ||
+	    strcmp(canon, "/private") == 0 ||
+	    strcmp(canon, "/tmp") == 0 ||
+	    strcmp(canon, "/private/tmp") == 0 ||
+	    strcmp(canon, "/Applications") == 0 ||
+	    strcmp(canon, "/Library") == 0 ||
+	    strcmp(canon, "/Users") == 0) {
+		prot = true;
+		goto out;
+	}
+
+	for (i = 0; sys_trees[i]; i++) {
+		if (is_under_prefix(canon, sys_trees[i])) {
 			prot = true;
 			goto out;
 		}
 	}
 
-	if (is_under_prefix(resolved, "/System") ||
-	    is_under_prefix(resolved, "/bin") ||
-	    is_under_prefix(resolved, "/sbin")) {
+	if (real_home && real_home[0] != '\0' &&
+	    is_under_prefix(real_home, "/private/tmp") &&
+	    is_under_prefix(canon, real_home) &&
+	    strcmp(canon, real_home) != 0)
+		in_test_tmp_root = true;
+	if (real_apps_dir[0] != '\0' &&
+	    is_under_prefix(real_apps_dir, "/private/tmp") &&
+	    is_under_prefix(canon, real_apps_dir) &&
+	    strcmp(canon, real_apps_dir) != 0)
+		in_test_tmp_root = true;
+	if (real_prefix[0] != '\0' &&
+	    is_under_prefix(real_prefix, "/private/tmp") &&
+	    is_under_prefix(canon, real_prefix) &&
+	    strcmp(canon, real_prefix) != 0)
+		in_test_tmp_root = true;
+
+	if (is_under_prefix(canon, "/tmp") ||
+	    (is_under_prefix(canon, "/private") && !in_test_tmp_root)) {
 		prot = true;
 		goto out;
 	}
 
-	if (home && home[0] != '\0') {
-		if (strcmp(resolved, home) == 0) {
+	if (is_under_prefix(canon, "/Users")) {
+		bool my_home = real_home && real_home[0] != '\0' &&
+			       is_under_prefix(real_home, "/Users") &&
+			       is_under_prefix(canon, real_home) &&
+			       strcmp(canon, real_home) != 0;
+
+		if (!my_home) {
+			prot = true;
+			goto out;
+		}
+	}
+
+	for (i = 0; app_protected[i]; i++) {
+		if (is_under_prefix(canon, app_protected[i])) {
+			prot = true;
+			goto out;
+		}
+	}
+
+	if (is_under_prefix(canon, "/Library") &&
+	    !is_allowed_library_subpath(canon)) {
+		prot = true;
+		goto out;
+	}
+
+	if (real_home && real_home[0] != '\0') {
+		if (strcmp(canon, real_home) == 0) {
 			prot = true;
 			goto out;
 		}
@@ -386,8 +566,8 @@ static bool is_protected_path(const char *resolved, const char *home,
 			char cand[PATH_MAX];
 
 			snprintf(cand, sizeof(cand), "%s/%s",
-				 home, home_rel_exact[i]);
-			if (strcmp(resolved, cand) == 0) {
+				 real_home, home_rel_exact[i]);
+			if (strcmp(canon, cand) == 0) {
 				prot = true;
 				goto out;
 			}
@@ -395,12 +575,12 @@ static bool is_protected_path(const char *resolved, const char *home,
 	}
 
 	if (paths) {
-		if (strcmp(resolved, paths->prefix) == 0 ||
-		    strcmp(resolved, paths->apps_dir) == 0 ||
-		    is_under_prefix(resolved, paths->store_dir) ||
-		    is_under_prefix(resolved, paths->var_dir) ||
-		    is_under_prefix(resolved, paths->bin_dir) ||
-		    is_under_prefix(resolved, paths->cache_dir)) {
+		if (strcmp(canon, real_prefix) == 0 ||
+		    strcmp(canon, real_apps_dir) == 0 ||
+		    is_under_prefix(canon, real_store_dir) ||
+		    is_under_prefix(canon, real_var_dir) ||
+		    is_under_prefix(canon, real_bin_dir) ||
+		    is_under_prefix(canon, real_cache_dir)) {
 			prot = true;
 			goto out;
 		}
@@ -416,7 +596,11 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 {
 	int ret = 0;
 	char home[PATH_MAX] = { 0 };
+	char real_home[PATH_MAX] = { 0 };
+	char real_apps_dir[PATH_MAX] = { 0 };
+	char real_prefix[PATH_MAX] = { 0 };
 	char buf[PATH_MAX];
+	char canon[PATH_MAX];
 	size_t len;
 	bool from_home = false;
 	const char *kind = is_zap ? "zap" : "delete";
@@ -488,7 +672,47 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 		len--;
 	}
 
-	if (is_protected_path(buf, home, paths)) {
+	canonicalize_best_effort(home, real_home, sizeof(real_home));
+	canonicalize_best_effort(paths->apps_dir, real_apps_dir,
+				 sizeof(real_apps_dir));
+	canonicalize_best_effort(paths->prefix, real_prefix,
+				 sizeof(real_prefix));
+
+	ret = canonicalize_with_deepest_ancestor(buf, canon, sizeof(canon),
+						 err, err_cap);
+	if (ret < 0)
+		goto out;
+
+	if (from_home) {
+		if (!is_under_prefix(canon, real_home) ||
+		    strcmp(canon, real_home) == 0) {
+			set_err(err, err_cap,
+				"unsafe symlink traversal in %s path '%s' (escapes HOME)",
+				kind, raw_path);
+			ret = -EPERM;
+			goto out;
+		}
+	} else if (is_under_prefix(buf, paths->apps_dir)) {
+		if (!is_under_prefix(canon, real_apps_dir) ||
+		    strcmp(canon, real_apps_dir) == 0) {
+			set_err(err, err_cap,
+				"unsafe symlink traversal in %s path '%s' (escapes '%s')",
+				kind, raw_path, paths->apps_dir);
+			ret = -EPERM;
+			goto out;
+		}
+	} else if (is_under_prefix(buf, paths->prefix)) {
+		if (!is_under_prefix(canon, real_prefix) ||
+		    strcmp(canon, real_prefix) == 0) {
+			set_err(err, err_cap,
+				"unsafe symlink traversal in %s path '%s' (escapes '%s')",
+				kind, raw_path, paths->prefix);
+			ret = -EPERM;
+			goto out;
+		}
+	}
+
+	if (is_protected_canonical_path(canon, real_home, paths)) {
 		set_err(err, err_cap,
 			"refusing protected %s path '%s'", kind, raw_path);
 		ret = -EPERM;
@@ -496,9 +720,10 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 	}
 
 	if (paths->scope == RIME_SCOPE_USER) {
-		bool allowed = (from_home && is_under_prefix(buf, home)) ||
-			       is_under_prefix(buf, paths->apps_dir) ||
-			       is_under_prefix(buf, paths->prefix);
+		bool allowed = (from_home &&
+				is_under_prefix(canon, real_home)) ||
+			       is_under_prefix(canon, real_apps_dir) ||
+			       is_under_prefix(canon, real_prefix);
 		if (!allowed) {
 			set_err(err, err_cap,
 				"%s path '%s' is outside user scope",
@@ -508,18 +733,277 @@ static int validate_zap_or_delete_path(const struct rime_paths *paths,
 		}
 	}
 
-	if (from_home) {
-		ret = check_ancestor_not_escaped(buf, home, err, err_cap);
-		if (ret < 0)
-			goto out;
-	}
-
 	if (out_resolved) {
-		if (strlen(buf) >= out_cap) {
+		if (strlen(canon) >= out_cap) {
 			ret = -ENAMETOOLONG;
 			goto out;
 		}
-		strcpy(out_resolved, buf);
+		strcpy(out_resolved, canon);
+	}
+out:
+	return ret;
+}
+
+int rime_cask_resolve_pkgutil_path(const char *volume,
+				   const char *install_location,
+				   const char *rel_file,
+				   const char *root_override,
+				   char *out_path, size_t out_cap,
+				   char *err, size_t err_cap)
+{
+	int ret = 0;
+	char clean_loc[PATH_MAX] = { 0 };
+	char clean_rel[PATH_MAX] = { 0 };
+	char root_dir[PATH_MAX];
+	char real_root[PATH_MAX];
+	char base_dir[PATH_MAX];
+	char rel_combined[PATH_MAX];
+	char rel_as_abs[PATH_MAX];
+	char joined[PATH_MAX];
+	char parent[PATH_MAX];
+	char canon_base[PATH_MAX];
+	char canon_parent[PATH_MAX];
+	char canon_allowed[PATH_MAX];
+	char allowed_sub[PATH_MAX];
+	char *slash;
+	const char *base_name;
+	size_t len;
+	int n;
+
+	if (err && err_cap > 0)
+		err[0] = '\0';
+	if (out_path && out_cap > 0)
+		out_path[0] = '\0';
+
+	if (!rel_file || rel_file[0] == '\0' || !out_path || out_cap == 0) {
+		set_err(err, err_cap, "invalid pkgutil path arguments");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (!volume || strcmp(volume, "/") != 0) {
+		set_err(err, err_cap,
+			"untrusted pkgutil volume '%s'",
+			volume ? volume : "(null)");
+		ret = -EPERM;
+		goto out;
+	}
+
+	if (has_ctrl_chars(rel_file) || strpbrk(rel_file, "*?[") != NULL ||
+	    rel_file[0] == '/' || strstr(rel_file, "//") != NULL ||
+	    path_has_dot_segments(rel_file)) {
+		set_err(err, err_cap,
+			"unsafe pkgutil file path '%s'", rel_file);
+		ret = -EPERM;
+		goto out;
+	}
+
+	len = strlen(rel_file);
+	if (len >= sizeof(clean_rel)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+	strcpy(clean_rel, rel_file);
+	while (len > 0 && clean_rel[len - 1] == '/') {
+		clean_rel[len - 1] = '\0';
+		len--;
+	}
+	if (clean_rel[0] == '\0') {
+		set_err(err, err_cap, "empty pkgutil file path");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (install_location && install_location[0] != '\0') {
+		const char *p = install_location;
+
+		if (has_ctrl_chars(p) || strpbrk(p, "*?[") != NULL ||
+		    strstr(p, "//") != NULL || path_has_dot_segments(p)) {
+			set_err(err, err_cap,
+				"unsafe pkgutil install-location '%s'", p);
+			ret = -EPERM;
+			goto out;
+		}
+		while (*p == '/')
+			p++;
+		len = strlen(p);
+		if (len >= sizeof(clean_loc)) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+		strcpy(clean_loc, p);
+		while (len > 0 && clean_loc[len - 1] == '/') {
+			clean_loc[len - 1] = '\0';
+			len--;
+		}
+	}
+
+	if (root_override && root_override[0] != '\0') {
+		if (root_override[0] != '/') {
+			set_err(err, err_cap,
+				"pkgutil root_override must be absolute");
+			ret = -EINVAL;
+			goto out;
+		}
+		len = strlen(root_override);
+		if (len >= sizeof(root_dir)) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+		strcpy(root_dir, root_override);
+		while (len > 1 && root_dir[len - 1] == '/') {
+			root_dir[len - 1] = '\0';
+			len--;
+		}
+		if (!realpath(root_dir, real_root)) {
+			ret = -errno;
+			set_err(err, err_cap,
+				"cannot resolve root_override '%s': %s",
+				root_dir, strerror(-ret));
+			goto out;
+		}
+	} else {
+		strcpy(root_dir, "/");
+		strcpy(real_root, "/");
+	}
+
+	if (clean_loc[0] == '\0') {
+		if (strlen(root_dir) >= sizeof(base_dir) ||
+		    strlen(clean_rel) >= sizeof(rel_combined)) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+		strcpy(base_dir, root_dir);
+		strcpy(rel_combined, clean_rel);
+	} else {
+		if (strcmp(root_dir, "/") == 0)
+			n = snprintf(base_dir, sizeof(base_dir), "/%s",
+				     clean_loc);
+		else
+			n = snprintf(base_dir, sizeof(base_dir), "%s/%s",
+				     root_dir, clean_loc);
+		if (n < 0 || (size_t)n >= sizeof(base_dir)) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+		n = snprintf(rel_combined, sizeof(rel_combined), "%s/%s",
+			     clean_loc, clean_rel);
+		if (n < 0 || (size_t)n >= sizeof(rel_combined)) {
+			ret = -ENAMETOOLONG;
+			goto out;
+		}
+	}
+
+	n = snprintf(rel_as_abs, sizeof(rel_as_abs), "/%s", rel_combined);
+	if (n < 0 || (size_t)n >= sizeof(rel_as_abs)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	if (is_under_prefix(rel_as_abs, "/Applications") &&
+	    strcmp(rel_as_abs, "/Applications") != 0 &&
+	    !is_under_prefix(rel_as_abs, "/Applications/Utilities") &&
+	    !is_under_prefix(rel_as_abs, "/Applications/Safari.app") &&
+	    !is_under_prefix(rel_as_abs, "/Applications/App Store.app") &&
+	    !is_under_prefix(rel_as_abs, "/Applications/System Settings.app")) {
+		n = snprintf(allowed_sub, sizeof(allowed_sub), "%s",
+			     strcmp(real_root, "/") == 0 ? "/Applications" :
+			     "");
+		if (strcmp(real_root, "/") != 0)
+			n = snprintf(allowed_sub, sizeof(allowed_sub),
+				     "%s/Applications", real_root);
+	} else if (is_allowed_library_subpath(rel_as_abs)) {
+		if (strcmp(real_root, "/") == 0)
+			n = snprintf(allowed_sub, sizeof(allowed_sub),
+				     "/Library");
+		else
+			n = snprintf(allowed_sub, sizeof(allowed_sub),
+				     "%s/Library", real_root);
+	} else {
+		set_err(err, err_cap,
+			"untrusted pkgutil target location '%s'", rel_as_abs);
+		ret = -EPERM;
+		goto out;
+	}
+	if (n < 0 || (size_t)n >= sizeof(allowed_sub)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+	canonicalize_best_effort(allowed_sub, canon_allowed,
+				 sizeof(canon_allowed));
+
+	if (strcmp(base_dir, "/") == 0)
+		n = snprintf(joined, sizeof(joined), "/%s", clean_rel);
+	else
+		n = snprintf(joined, sizeof(joined), "%s/%s",
+			     base_dir, clean_rel);
+	if (n < 0 || (size_t)n >= sizeof(joined)) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	strcpy(parent, joined);
+	slash = strrchr(parent, '/');
+	if (!slash) {
+		ret = -EINVAL;
+		goto out;
+	}
+	base_name = slash + 1;
+	if (slash == parent)
+		parent[1] = '\0';
+	else
+		*slash = '\0';
+
+	if (clean_loc[0] != '\0') {
+		ret = canonicalize_with_deepest_ancestor(base_dir, canon_base,
+							 sizeof(canon_base),
+							 err, err_cap);
+		if (ret < 0)
+			goto out;
+		if (!is_under_prefix(canon_base, canon_allowed)) {
+			set_err(err, err_cap,
+				"pkgutil install-location '%s' escapes '%s'",
+				base_dir, canon_allowed);
+			ret = -EPERM;
+			goto out;
+		}
+	} else {
+		strcpy(canon_base, canon_allowed);
+	}
+
+	ret = canonicalize_with_deepest_ancestor(parent, canon_parent,
+						 sizeof(canon_parent),
+						 err, err_cap);
+	if (ret < 0)
+		goto out;
+
+	if (!is_under_prefix(canon_parent, canon_base) ||
+	    !is_under_prefix(canon_parent, canon_allowed)) {
+		set_err(err, err_cap,
+			"pkgutil path '%s' escapes base '%s'",
+			joined, canon_base);
+		ret = -EPERM;
+		goto out;
+	}
+
+	if (strcmp(canon_parent, "/") == 0)
+		n = snprintf(out_path, out_cap, "/%s", base_name);
+	else
+		n = snprintf(out_path, out_cap, "%s/%s",
+			     canon_parent, base_name);
+	if (n < 0 || (size_t)n >= out_cap) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
+
+	if (!root_override || root_override[0] == '\0') {
+		if (is_protected_canonical_path(out_path, NULL, NULL)) {
+			set_err(err, err_cap,
+				"refusing protected pkgutil path '%s'",
+				out_path);
+			ret = -EPERM;
+			goto out;
+		}
 	}
 out:
 	return ret;
@@ -956,7 +1440,7 @@ static int format_opposite_db_err(enum rime_scope opp_scope, int db_ret,
 		path_str = opp_paths.db_path;
 
 	set_err(err, err_cap,
-		"cannot inspect %s scope database '%s' for Bundle ID conflicts (%s); if it is a WAL database with absent -wal/-shm sidefiles in an unwritable directory, ensure permissions allow reading/locking or inspect with appropriate privileges",
+		"cannot inspect %s scope database '%s' for Bundle ID conflicts (%s); ensure permissions allow read-only access (or inspect with appropriate privileges)",
 		rime_scope_name(opp_scope), path_str, strerror(-db_ret));
 
 	return db_ret;
@@ -1111,7 +1595,11 @@ static int install_app_cask_do(const struct rime_paths *paths,
 	}
 
 	if (lstat(target_path, &st) == 0) {
-		if (!existing_found && !force) {
+		bool same_target = existing_found &&
+				   strcmp(existing_app.target_path,
+					  target_path) == 0;
+
+		if (!same_target && !force) {
 			set_err(err, err_cap,
 				"destination '%s' already exists (pass --force to overwrite)",
 				target_path);
@@ -1522,45 +2010,65 @@ static void remove_cask_binary_links(const struct rime_paths *paths,
 static void teardown_pkg_receipt_do(const char *pkgutil_id)
 {
 	struct rime_proc_opts opts;
+	struct rime_proc_result info_res = { 0 };
 	struct rime_proc_result res = { 0 };
+	char volume[PATH_MAX] = { 0 };
+	char install_location[PATH_MAX] = { 0 };
+	const char *const argv_info[] = {
+		"/usr/sbin/pkgutil", "--pkg-info-plist", pkgutil_id, NULL
+	};
 	const char *const argv_files[] = {
 		"/usr/sbin/pkgutil", "--only-files", "--files", pkgutil_id, NULL
 	};
 	const char *const argv_forget[] = {
 		"/usr/sbin/pkgutil", "--forget", pkgutil_id, NULL
 	};
+	bool have_info = false;
 
 	memset(&opts, 0, sizeof(opts));
-	opts.argv = argv_files;
-	if (rime_proc_run(&opts, &res) == 0 && res.exit_code == 0 &&
-	    res.stdout_buf) {
-		char *line = res.stdout_buf;
+	opts.argv = argv_info;
+	if (rime_proc_run(&opts, &info_res) == 0 && info_res.exit_code == 0 &&
+	    info_res.stdout_buf &&
+	    rime_plist_parse_pkgutil_info(info_res.stdout_buf,
+					  info_res.stdout_len,
+					  volume, sizeof(volume),
+					  install_location,
+					  sizeof(install_location),
+					  NULL, 0) == 0) {
+		have_info = true;
+	}
+	rime_proc_result_free(&info_res);
 
-		while (line && *line != '\0') {
-			char *nl = strchr(line, '\n');
-			char abs_path[PATH_MAX];
-			struct stat st;
+	if (have_info) {
+		memset(&opts, 0, sizeof(opts));
+		opts.argv = argv_files;
+		if (rime_proc_run(&opts, &res) == 0 && res.exit_code == 0 &&
+		    res.stdout_buf) {
+			char *line = res.stdout_buf;
 
-			if (nl)
-				*nl = '\0';
+			while (line && *line != '\0') {
+				char *nl = strchr(line, '\n');
+				char abs_path[PATH_MAX];
+				struct stat st;
 
-			if (line[0] != '\0' && !path_has_dot_segments(line)) {
-				snprintf(abs_path, sizeof(abs_path), "/%s",
-					 line[0] == '/' ? line + 1 : line);
-				if ((is_under_prefix(abs_path, "/Applications") ||
-				     is_under_prefix(abs_path, "/Library") ||
-				     is_under_prefix(abs_path, "/usr/local")) &&
-				    !is_protected_path(abs_path, NULL, NULL) &&
+				if (nl)
+					*nl = '\0';
+
+				if (line[0] != '\0' &&
+				    rime_cask_resolve_pkgutil_path(
+					    volume, install_location, line,
+					    NULL, abs_path, sizeof(abs_path),
+					    NULL, 0) == 0 &&
 				    lstat(abs_path, &st) == 0 &&
 				    !S_ISDIR(st.st_mode)) {
 					(void)unlink(abs_path);
 				}
-			}
 
-			line = nl ? nl + 1 : NULL;
+				line = nl ? nl + 1 : NULL;
+			}
 		}
+		rime_proc_result_free(&res);
 	}
-	rime_proc_result_free(&res);
 
 	memset(&opts, 0, sizeof(opts));
 	opts.argv = argv_forget;
@@ -1842,6 +2350,7 @@ int rime_cask_verify(const struct rime_paths *paths,
 	size_t n_apps = 0;
 	size_t i;
 	char first_err[512] = { 0 };
+	int first_err_ret = 0;
 
 	if (err && err_cap > 0)
 		err[0] = '\0';
@@ -1938,6 +2447,8 @@ int rime_cask_verify(const struct rime_paths *paths,
 next_app:
 		if (aret < 0) {
 			out->failures++;
+			if (first_err_ret == 0)
+				first_err_ret = aret;
 			if (first_err[0] == '\0')
 				snprintf(first_err, sizeof(first_err), "%s",
 					 app_err[0] ? app_err : strerror(-aret));
@@ -1948,7 +2459,7 @@ next_app:
 
 	if (out->failures > 0) {
 		set_err(err, err_cap, "%s", first_err);
-		ret = -EACCES;
+		ret = first_err_ret != 0 ? first_err_ret : -EIO;
 	}
 
 	rime_db_app_list_free(apps, n_apps);
@@ -2175,7 +2686,7 @@ int rime_cask_outdated(const struct rime_paths *paths,
 				continue;
 		}
 
-		e = &entries[count];
+		e = &entries[count++];
 		ret = dup_opt_str(apps[i].token, &e->token);
 		if (ret == 0)
 			ret = dup_opt_str(apps[i].install_type,
@@ -2255,8 +2766,6 @@ int rime_cask_outdated(const struct rime_paths *paths,
 		ret = dup_opt_str(status, &e->status);
 		if (ret < 0)
 			goto out_free;
-
-		count++;
 	}
 
 	*out_entries = entries;

@@ -434,3 +434,108 @@ void rime_plist_mount_list_free(char **mounts, size_t count)
 out:
 	return;
 }
+
+int rime_plist_parse_pkgutil_info(const char *plist_text, size_t len,
+				  char *out_volume, size_t vol_cap,
+				  char *out_location, size_t loc_cap,
+				  char *err, size_t err_cap)
+{
+	int ret = 0;
+	const char *xml_start;
+	size_t xml_len;
+	CFDataRef data = NULL;
+	CFPropertyListRef plist = NULL;
+	CFErrorRef cf_err = NULL;
+	CFDictionaryRef dict;
+	char *vol = NULL;
+	char *loc = NULL;
+
+	if (err && err_cap > 0)
+		err[0] = '\0';
+	if (out_volume && vol_cap > 0)
+		out_volume[0] = '\0';
+	if (out_location && loc_cap > 0)
+		out_location[0] = '\0';
+
+	if (!plist_text || !out_volume || vol_cap == 0 ||
+	    !out_location || loc_cap == 0) {
+		set_err(err, err_cap, "invalid arguments");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	xml_start = find_plist_start(plist_text, len);
+	if (!xml_start) {
+		set_err(err, err_cap,
+			"pkgutil --pkg-info-plist output did not contain XML plist");
+		ret = -EINVAL;
+		goto out;
+	}
+	xml_len = len - (size_t)(xml_start - plist_text);
+	if (xml_len > (size_t)LONG_MAX) {
+		ret = -EFBIG;
+		goto out;
+	}
+
+	data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault,
+					   (const UInt8 *)xml_start,
+					   (CFIndex)xml_len,
+					   kCFAllocatorNull);
+	if (!data) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	plist = CFPropertyListCreateWithData(kCFAllocatorDefault, data,
+					     kCFPropertyListImmutable,
+					     NULL, &cf_err);
+	if (!plist || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+		set_err(err, err_cap, "failed to parse pkgutil info plist");
+		ret = -EINVAL;
+		goto out_cf;
+	}
+
+	dict = (CFDictionaryRef)plist;
+
+	ret = read_optional_dict_str(dict, CFSTR("volume"),
+				     &vol, err, err_cap, "volume");
+	if (ret < 0)
+		goto out_free;
+	if (!vol || vol[0] == '\0') {
+		set_err(err, err_cap, "pkgutil plist missing volume");
+		ret = -EINVAL;
+		goto out_free;
+	}
+
+	ret = read_optional_dict_str(dict, CFSTR("install-location"),
+				     &loc, err, err_cap, "install-location");
+	if (ret < 0)
+		goto out_free;
+
+	if (strlen(vol) >= vol_cap) {
+		ret = -ENAMETOOLONG;
+		goto out_free;
+	}
+	strcpy(out_volume, vol);
+
+	if (loc) {
+		if (strlen(loc) >= loc_cap) {
+			ret = -ENAMETOOLONG;
+			goto out_free;
+		}
+		strcpy(out_location, loc);
+	}
+
+out_free:
+	free(vol);
+	free(loc);
+out_cf:
+	if (cf_err)
+		CFRelease(cf_err);
+	if (plist)
+		CFRelease(plist);
+	if (data)
+		CFRelease(data);
+out:
+	return ret;
+}

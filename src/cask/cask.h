@@ -38,6 +38,13 @@ int rime_cask_validate_zap_path(const struct rime_paths *paths,
 				char *out_resolved, size_t out_cap,
 				char *err, size_t err_cap);
 
+int rime_cask_resolve_pkgutil_path(const char *volume,
+				   const char *install_location,
+				   const char *rel_file,
+				   const char *root_override,
+				   char *out_path, size_t out_cap,
+				   char *err, size_t err_cap);
+
 int rime_cask_install_recipe_file(const struct rime_paths *paths,
 				  const char *recipe_path,
 				  bool force, bool no_quarantine,

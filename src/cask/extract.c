@@ -760,7 +760,33 @@ void rime_cask_stage_cleanup(struct rime_cask_stage *stage)
 		}
 	}
 
-	if (any_failed && stage->dev_entry[0] != '\0')
+	if (stage->is_dmg && stage->mnt_root[0] != '\0' &&
+	    (stage->mount_count == 0 || any_failed)) {
+		DIR *mdir = opendir(stage->mnt_root);
+
+		if (mdir) {
+			struct dirent *ent;
+
+			while ((ent = readdir(mdir)) != NULL) {
+				char child[PATH_MAX];
+				int n;
+
+				if (strcmp(ent->d_name, ".") == 0 ||
+				    strcmp(ent->d_name, "..") == 0)
+					continue;
+				n = snprintf(child, sizeof(child), "%s/%s",
+					     stage->mnt_root, ent->d_name);
+				if (n < 0 || (size_t)n >= sizeof(child))
+					continue;
+				if (detach_target_do(child, false) < 0)
+					(void)detach_target_do(child, true);
+			}
+			closedir(mdir);
+		}
+	}
+
+	if ((any_failed || stage->mount_count == 0) &&
+	    stage->dev_entry[0] != '\0')
 		(void)detach_target_do(stage->dev_entry, true);
 
 	rime_plist_mount_list_free(stage->mount_points, stage->mount_count);

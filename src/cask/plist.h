@@ -20,4 +20,9 @@ int rime_plist_parse_hdiutil_attach(const char *plist_text, size_t len,
 				    char *err, size_t err_cap);
 void rime_plist_mount_list_free(char **mounts, size_t count);
 
+int rime_plist_parse_pkgutil_info(const char *plist_text, size_t len,
+				  char *out_volume, size_t vol_cap,
+				  char *out_location, size_t loc_cap,
+				  char *err, size_t err_cap);
+
 #endif /* RIME_CASK_PLIST_H */
