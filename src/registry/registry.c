@@ -1516,7 +1516,8 @@ int rime_registry_update_all(const struct rime_paths *paths,
 			r = rime_import_brew_formula(old_rec.source.origin_ref,
 						     &new_toml, &new_len,
 						     item_err, sizeof(item_err));
-		} else if (strcmp(old_rec.source.importer, "nix") == 0) {
+		} else if (strcmp(old_rec.source.importer, "nixpkgs") == 0 ||
+			   strcmp(old_rec.source.importer, "nix") == 0) {
 			r = rime_import_nix(old_rec.source.origin_ref,
 					    &new_toml, &new_len,
 					    item_err, sizeof(item_err));
@@ -1564,6 +1565,54 @@ int rime_registry_update_all(const struct rime_paths *paths,
 
 		new_ver = new_rec.package.upstream_version;
 
+		if (!new_rec.package.name ||
+		    !is_valid_pkg_name(new_rec.package.name) ||
+		    strcmp(new_rec.package.name, local_names[i]) != 0) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_ERROR,
+						   local_names[i],
+						   old_ver, new_ver,
+						   "regenerated package name mismatch");
+			rime_recipe_free(&new_rec);
+			free(new_toml);
+			rime_recipe_free(&old_rec);
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		{
+			static const char placeholder_sha[] =
+				"0000000000000000000000000000000000000000000000000000000000000000";
+			static const char placeholder_url[] =
+				"https://example.invalid/rime-import-placeholder.tar.gz";
+			bool old_sha_valid = old_rec.source.sha256 &&
+				strcmp(old_rec.source.sha256, placeholder_sha) != 0;
+			bool new_sha_placeholder = !new_rec.source.sha256 ||
+				strcmp(new_rec.source.sha256, placeholder_sha) == 0;
+			bool old_url_valid = old_rec.source.url &&
+				strcmp(old_rec.source.url, placeholder_url) != 0;
+			bool new_url_placeholder = !new_rec.source.url ||
+				strcmp(new_rec.source.url, placeholder_url) == 0;
+
+			if ((old_sha_valid && new_sha_placeholder) ||
+			    (old_url_valid && new_url_placeholder)) {
+				ret = append_update_result(&results, &count, &cap,
+							   RIME_UPDATE_LOCAL,
+							   RIME_UPDATE_ERROR,
+							   local_names[i],
+							   old_ver, new_ver,
+							   "regenerated recipe has placeholder checksum or URL");
+				rime_recipe_free(&new_rec);
+				free(new_toml);
+				rime_recipe_free(&old_rec);
+				if (ret < 0)
+					goto out;
+				continue;
+			}
+		}
+
 		if (strcmp_nullable(old_rec.package.upstream_version,
 				    new_rec.package.upstream_version) != 0 ||
 		    strcmp_nullable(old_rec.source.sha256,
@@ -1601,12 +1650,28 @@ int rime_registry_update_all(const struct rime_paths *paths,
 			goto out;
 	}
 
-	ret = rime_registry_list(paths, &entries, &remote_count, err, err_cap);
-	if (ret < 0)
-		goto out;
+	{
+		char list_err[256] = { 0 };
+		int list_r = rime_registry_list(paths, &entries, &remote_count,
+						list_err, sizeof(list_err));
+		if (list_r < 0) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_REMOTE,
+						   RIME_UPDATE_ERROR,
+						   "registries.toml", NULL, NULL,
+						   list_err[0] ? list_err : strerror(-list_r));
+			if (ret < 0)
+				goto out;
+			remote_count = 0;
+		}
+	}
 
 	for (i = 0; i < remote_count; i++) {
 		char reg_err[256] = { 0 };
+		char cached_index_path[PATH_MAX];
+		char old_sha[RIME_SHA256_HEX_LEN + 1] = { 0 };
+		char new_sha[RIME_SHA256_HEX_LEN + 1] = { 0 };
+		bool had_old_index = false;
 		int r;
 
 		if (!entries[i].enabled) {
@@ -1620,6 +1685,17 @@ int rime_registry_update_all(const struct rime_paths *paths,
 			continue;
 		}
 
+		if (snprintf(cached_index_path, sizeof(cached_index_path),
+			     "%s/%s/index.json", paths->registry_cache_dir,
+			     entries[i].name) < (int)sizeof(cached_index_path)) {
+			bool exists = false;
+			if (rime_fs_exists(cached_index_path, &exists) == 0 &&
+			    exists &&
+			    rime_sha256_file(cached_index_path, old_sha) == 0) {
+				had_old_index = true;
+			}
+		}
+
 		r = rime_registry_sync_remote(paths, entries[i].name,
 					      reg_err, sizeof(reg_err));
 		if (r < 0) {
@@ -1628,6 +1704,14 @@ int rime_registry_update_all(const struct rime_paths *paths,
 						   RIME_UPDATE_ERROR,
 						   entries[i].name, NULL, NULL,
 						   reg_err[0] ? reg_err : strerror(-r));
+		} else if (had_old_index &&
+			   rime_sha256_file(cached_index_path, new_sha) == 0 &&
+			   strcmp(old_sha, new_sha) == 0) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_REMOTE,
+						   RIME_UPDATE_UP_TO_DATE,
+						   entries[i].name, NULL, NULL,
+						   "up to date");
 		} else {
 			ret = append_update_result(&results, &count, &cap,
 						   RIME_UPDATE_REMOTE,
