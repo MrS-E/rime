@@ -95,8 +95,56 @@ static bool is_valid_registry_url(const char *url)
 		return true;
 	if (strncmp(url, "file://", 7) == 0 && url[7] != '\0')
 		return true;
+	if (strncmp(url, "brew://", 7) == 0)
+		return true;
+	if (strncmp(url, "nixpkgs://", 10) == 0)
+		return true;
 
 	return false;
+}
+
+const char *rime_registry_type_str(enum rime_registry_type type)
+{
+	switch (type) {
+	case RIME_REGISTRY_HTTP:
+		return "http";
+	case RIME_REGISTRY_BREW:
+		return "brew";
+	case RIME_REGISTRY_NIXPKGS:
+		return "nixpkgs";
+	default:
+		return "http";
+	}
+}
+
+int rime_registry_type_from_str(const char *s, enum rime_registry_type *out)
+{
+	if (!s || !out)
+		return -EINVAL;
+
+	if (strcmp(s, "http") == 0) {
+		*out = RIME_REGISTRY_HTTP;
+		return 0;
+	}
+	if (strcmp(s, "brew") == 0) {
+		*out = RIME_REGISTRY_BREW;
+		return 0;
+	}
+	if (strcmp(s, "nixpkgs") == 0) {
+		*out = RIME_REGISTRY_NIXPKGS;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static enum rime_registry_type infer_registry_type_from_url(const char *url)
+{
+	if (url && strncmp(url, "brew://", 7) == 0)
+		return RIME_REGISTRY_BREW;
+	if (url && strncmp(url, "nixpkgs://", 10) == 0)
+		return RIME_REGISTRY_NIXPKGS;
+	return RIME_REGISTRY_HTTP;
 }
 
 static int cmp_str_ptr(const void *a, const void *b)
@@ -213,7 +261,9 @@ int rime_registry_list(const struct rime_paths *paths,
 		toml_table_t *tab = toml_table_at(arr, i);
 		toml_datum_t d_name;
 		toml_datum_t d_url;
+		toml_datum_t d_type;
 		toml_datum_t d_enabled;
+		enum rime_registry_type reg_type;
 
 		if (!tab) {
 			set_err(err, err_cap, "invalid [[registry]] entry %d",
@@ -263,6 +313,24 @@ int rime_registry_list(const struct rime_paths *paths,
 			}
 		}
 
+		d_type = toml_string_in(tab, "type");
+		if (toml_key_exists(tab, "type")) {
+			if (!d_type.ok ||
+			    rime_registry_type_from_str(d_type.u.s, &reg_type) < 0) {
+				free(d_name.u.s);
+				free(d_url.u.s);
+				free(d_type.u.s);
+				set_err(err, err_cap,
+					"[[registry]] entry %d has invalid 'type'",
+					i);
+				ret = -EINVAL;
+				goto out;
+			}
+			free(d_type.u.s);
+		} else {
+			reg_type = infer_registry_type_from_url(d_url.u.s);
+		}
+
 		d_enabled = toml_bool_in(tab, "enabled");
 		if (toml_key_exists(tab, "enabled") && !d_enabled.ok) {
 			free(d_name.u.s);
@@ -276,6 +344,7 @@ int rime_registry_list(const struct rime_paths *paths,
 
 		entries[count].name = d_name.u.s;
 		entries[count].url = d_url.u.s;
+		entries[count].type = reg_type;
 		entries[count].enabled = d_enabled.ok ? (bool)d_enabled.u.b : true;
 		count++;
 	}
@@ -422,6 +491,9 @@ static int save_registries_conf(const struct rime_paths *paths,
 		    append_escaped_toml_str(&buf, &len, &cap, entries[i].name) < 0 ||
 		    append_raw_str(&buf, &len, &cap, "\"\nurl = \"") < 0 ||
 		    append_escaped_toml_str(&buf, &len, &cap, entries[i].url) < 0 ||
+		    append_raw_str(&buf, &len, &cap, "\"\ntype = \"") < 0 ||
+		    append_raw_str(&buf, &len, &cap,
+				   rime_registry_type_str(entries[i].type)) < 0 ||
 		    append_raw_str(&buf, &len, &cap, "\"\nenabled = ") < 0 ||
 		    append_raw_str(&buf, &len, &cap,
 				   entries[i].enabled ? "true\n\n" : "false\n\n") < 0) {
@@ -443,8 +515,9 @@ out:
 	return ret;
 }
 
-int rime_registry_add(const struct rime_paths *paths, const char *name,
-		      const char *url, char *err, size_t err_cap)
+int rime_registry_add_typed(const struct rime_paths *paths, const char *name,
+			    const char *url, enum rime_registry_type type,
+			    char *err, size_t err_cap)
 {
 	int ret = 0;
 	struct rime_registry_entry *entries = NULL;
@@ -454,6 +527,18 @@ int rime_registry_add(const struct rime_paths *paths, const char *name,
 
 	if (!paths || !is_safe_name(name) || !is_valid_registry_url(url)) {
 		set_err(err, err_cap, "invalid registry name or url");
+		return -EINVAL;
+	}
+	if (type != RIME_REGISTRY_HTTP && type != RIME_REGISTRY_BREW &&
+	    type != RIME_REGISTRY_NIXPKGS) {
+		set_err(err, err_cap, "invalid registry type");
+		return -EINVAL;
+	}
+	if (type == RIME_REGISTRY_HTTP &&
+	    (strncmp(url, "brew://", 7) == 0 ||
+	     strncmp(url, "nixpkgs://", 10) == 0)) {
+		set_err(err, err_cap,
+			"http registry cannot use brew:// or nixpkgs:// url");
 		return -EINVAL;
 	}
 
@@ -480,6 +565,7 @@ int rime_registry_add(const struct rime_paths *paths, const char *name,
 
 	entries[count].name = strdup(name);
 	entries[count].url = strdup(url);
+	entries[count].type = type;
 	entries[count].enabled = true;
 	if (!entries[count].name || !entries[count].url) {
 		free(entries[count].name);
@@ -494,6 +580,14 @@ int rime_registry_add(const struct rime_paths *paths, const char *name,
 out:
 	rime_registry_entries_free(entries, count);
 	return ret;
+}
+
+int rime_registry_add(const struct rime_paths *paths, const char *name,
+		      const char *url, char *err, size_t err_cap)
+{
+	return rime_registry_add_typed(paths, name, url,
+				       infer_registry_type_from_url(url),
+				       err, err_cap);
 }
 
 int rime_registry_remove(const struct rime_paths *paths, const char *name,
@@ -1042,6 +1136,9 @@ int rime_registry_sync_remote(const struct rime_paths *paths,
 			continue;
 		}
 
+		if (entries[i].type != RIME_REGISTRY_HTTP)
+			continue;
+
 		ret = sync_single_registry(paths, &entries[i], err, err_cap);
 		if (ret < 0)
 			break;
@@ -1238,6 +1335,66 @@ out:
 	return ret;
 }
 
+static int resolve_from_provider_entry(const struct rime_paths *paths,
+				       const struct rime_registry_entry *entry,
+				       const char *pkg_name,
+				       char *out_recipe_path, size_t out_cap,
+				       bool *out_found, bool *out_matched,
+				       char *err, size_t err_cap)
+{
+	char *toml_buf = NULL;
+	size_t toml_len = 0;
+	int ret = 0;
+
+	*out_found = false;
+	*out_matched = false;
+
+	if (entry->type == RIME_REGISTRY_BREW) {
+		char formula_err[256] = { 0 };
+		char cask_err[256] = { 0 };
+
+		ret = rime_import_brew_formula(pkg_name, &toml_buf, &toml_len,
+					       formula_err, sizeof(formula_err));
+		if (ret < 0) {
+			free(toml_buf);
+			toml_buf = NULL;
+			toml_len = 0;
+			ret = rime_import_brew_cask(pkg_name, &toml_buf,
+						    &toml_len, cask_err,
+						    sizeof(cask_err));
+		}
+		if (ret < 0) {
+			set_err(err, err_cap, "%s",
+				cask_err[0] ? cask_err :
+				(formula_err[0] ? formula_err : strerror(-ret)));
+			goto out;
+		}
+	} else if (entry->type == RIME_REGISTRY_NIXPKGS) {
+		ret = rime_import_nix(pkg_name, &toml_buf, &toml_len,
+				      err, err_cap);
+		if (ret < 0)
+			goto out;
+	} else {
+		set_err(err, err_cap, "unsupported provider registry type");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = rime_registry_local_add(paths, toml_buf, out_recipe_path, out_cap,
+				      err, err_cap);
+	if (ret < 0) {
+		*out_matched = true;
+		goto out;
+	}
+
+	*out_found = true;
+	ret = 0;
+
+out:
+	free(toml_buf);
+	return ret;
+}
+
 int rime_registry_resolve(const struct rime_paths *paths,
 			  const char *pkg_name,
 			  char *out_recipe_path, size_t out_cap,
@@ -1292,10 +1449,23 @@ int rime_registry_resolve(const struct rime_paths *paths,
 		if (!entries[i].enabled)
 			continue;
 
-		ret = resolve_from_remote_entry(paths, &entries[i], pkg_name,
-						out_recipe_path, out_cap,
-						&found, &matched,
-						reg_err, sizeof(reg_err));
+		if (entries[i].type == RIME_REGISTRY_HTTP) {
+			ret = resolve_from_remote_entry(paths, &entries[i],
+							pkg_name,
+							out_recipe_path,
+							out_cap,
+							&found, &matched,
+							reg_err,
+							sizeof(reg_err));
+		} else {
+			ret = resolve_from_provider_entry(paths, &entries[i],
+							  pkg_name,
+							  out_recipe_path,
+							  out_cap,
+							  &found, &matched,
+							  reg_err,
+							  sizeof(reg_err));
+		}
 		if (ret < 0) {
 			if (matched) {
 				set_err(err, err_cap, "%s",
@@ -1680,6 +1850,17 @@ int rime_registry_update_all(const struct rime_paths *paths,
 						   RIME_UPDATE_SKIPPED,
 						   entries[i].name, NULL, NULL,
 						   "disabled");
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		if (entries[i].type != RIME_REGISTRY_HTTP) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_REMOTE,
+						   RIME_UPDATE_UP_TO_DATE,
+						   entries[i].name, NULL, NULL,
+						   "up to date");
 			if (ret < 0)
 				goto out;
 			continue;

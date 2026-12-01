@@ -602,6 +602,123 @@ out:
 	return ret;
 }
 
+static int test_cli_provider_registries(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char global_root[PATH_MAX];
+	char home_dir[PATH_MAX];
+	struct cli_out out = { 0 };
+	yyjson_doc *doc = NULL;
+	yyjson_val *root = NULL;
+
+	snprintf(user_root, sizeof(user_root), "%s/prov_user", tmp_root);
+	snprintf(global_root, sizeof(global_root), "%s/prov_global", tmp_root);
+	snprintf(home_dir, sizeof(home_dir), "%s/prov_home", tmp_root);
+	CHECK(rime_fs_mkdir_p(home_dir, 0755) == 0);
+
+	{
+		const char *argv[] = {
+			RIME_BIN_PATH, "registry", "add",
+			"brew", "brew://", NULL
+		};
+		CHECK(run_rime(argv, tmp_root, user_root, global_root,
+			       home_dir, &out) == 0);
+		CHECK(out.exit_code == 0);
+		cli_out_free(&out);
+	}
+
+	{
+		const char *argv[] = {
+			RIME_BIN_PATH, "registry", "add",
+			"nixpkgs", "nixpkgs://", NULL
+		};
+		CHECK(run_rime(argv, tmp_root, user_root, global_root,
+			       home_dir, &out) == 0);
+		CHECK(out.exit_code == 0);
+		cli_out_free(&out);
+	}
+
+	{
+		const char *argv[] = {
+			RIME_BIN_PATH, "registry", "list", "--json", NULL
+		};
+		yyjson_val *item0;
+		yyjson_val *item1;
+		const char *n0;
+		const char *t0;
+		const char *n1;
+		const char *t1;
+
+		CHECK(run_rime(argv, tmp_root, user_root, global_root,
+			       home_dir, &out) == 0);
+		CHECK(out.exit_code == 0);
+		doc = yyjson_read(out.stdout_buf, strlen(out.stdout_buf), 0);
+		CHECK(doc != NULL);
+		root = yyjson_doc_get_root(doc);
+		CHECK(yyjson_is_arr(root));
+		CHECK(yyjson_arr_size(root) == 2);
+
+		item0 = yyjson_arr_get(root, 0);
+		item1 = yyjson_arr_get(root, 1);
+		n0 = yyjson_get_str(yyjson_obj_get(item0, "name"));
+		t0 = yyjson_get_str(yyjson_obj_get(item0, "type"));
+		n1 = yyjson_get_str(yyjson_obj_get(item1, "name"));
+		t1 = yyjson_get_str(yyjson_obj_get(item1, "type"));
+		CHECK(n0 && strcmp(n0, "brew") == 0);
+		CHECK(t0 && strcmp(t0, "brew") == 0);
+		CHECK(n1 && strcmp(n1, "nixpkgs") == 0);
+		CHECK(t1 && strcmp(t1, "nixpkgs") == 0);
+
+		yyjson_doc_free(doc);
+		doc = NULL;
+		cli_out_free(&out);
+	}
+
+	{
+		const char *argv[] = {
+			RIME_BIN_PATH, "update", "--json", NULL
+		};
+		size_t idx;
+		size_t max;
+		yyjson_val *item;
+		bool saw_brew = false;
+		bool saw_nix = false;
+
+		CHECK(run_rime(argv, tmp_root, user_root, global_root,
+			       home_dir, &out) == 0);
+		CHECK(out.exit_code == 0);
+		doc = yyjson_read(out.stdout_buf, strlen(out.stdout_buf), 0);
+		CHECK(doc != NULL);
+		root = yyjson_doc_get_root(doc);
+		CHECK(yyjson_is_arr(root));
+		CHECK(yyjson_arr_size(root) == 2);
+
+		yyjson_arr_foreach(root, idx, max, item) {
+			const char *name = yyjson_get_str(yyjson_obj_get(item, "name"));
+			const char *status = yyjson_get_str(yyjson_obj_get(item, "status"));
+			CHECK(name != NULL);
+			CHECK(status && strcmp(status, "up_to_date") == 0);
+			if (strcmp(name, "brew") == 0)
+				saw_brew = true;
+			if (strcmp(name, "nixpkgs") == 0)
+				saw_nix = true;
+		}
+		CHECK(saw_brew);
+		CHECK(saw_nix);
+
+		yyjson_doc_free(doc);
+		doc = NULL;
+		cli_out_free(&out);
+	}
+
+out:
+	if (doc)
+		yyjson_doc_free(doc);
+	cli_out_free(&out);
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -614,7 +731,8 @@ int main(void)
 
 	if (test_cli_registry_crud(tmp_root) < 0 ||
 	    test_cli_import_and_update(tmp_root) < 0 ||
-	    test_cli_install_name_and_path(tmp_root) < 0) {
+	    test_cli_install_name_and_path(tmp_root) < 0 ||
+	    test_cli_provider_registries(tmp_root) < 0) {
 		ret = 1;
 	}
 

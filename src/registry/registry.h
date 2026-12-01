@@ -6,11 +6,21 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+enum rime_registry_type {
+	RIME_REGISTRY_HTTP = 0,
+	RIME_REGISTRY_BREW = 1,
+	RIME_REGISTRY_NIXPKGS = 2,
+};
+
 struct rime_registry_entry {
 	char *name;
 	char *url;
+	enum rime_registry_type type;
 	bool enabled;
 };
+
+const char *rime_registry_type_str(enum rime_registry_type type);
+int rime_registry_type_from_str(const char *s, enum rime_registry_type *out);
 
 void rime_registry_entries_free(struct rime_registry_entry *entries,
 				size_t count);
@@ -21,6 +31,10 @@ int rime_registry_list(const struct rime_paths *paths,
 
 int rime_registry_add(const struct rime_paths *paths, const char *name,
 		      const char *url, char *err, size_t err_cap);
+
+int rime_registry_add_typed(const struct rime_paths *paths, const char *name,
+			    const char *url, enum rime_registry_type type,
+			    char *err, size_t err_cap);
 
 int rime_registry_remove(const struct rime_paths *paths, const char *name,
 			 char *err, size_t err_cap);

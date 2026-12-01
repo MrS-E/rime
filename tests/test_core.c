@@ -1091,6 +1091,66 @@ out:
 	return ret;
 }
 
+static int test_registry_provider_types(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	struct rime_paths paths;
+	struct rime_registry_entry *entries = NULL;
+	size_t count = 0;
+	struct rime_update_result *results = NULL;
+	size_t res_count = 0;
+	char err[256] = { 0 };
+	size_t i;
+	bool saw_brew = false;
+	bool saw_nix = false;
+
+	snprintf(user_root, sizeof(user_root), "%s/reg_providers_user", tmp_root);
+	CHECK(setenv("RIME_USER_ROOT", user_root, 1) == 0);
+	CHECK(rime_paths_init(&paths, RIME_SCOPE_USER) == 0);
+	CHECK(rime_paths_ensure_dirs(&paths) == 0);
+
+	CHECK(rime_registry_add(&paths, "brew", "brew://",
+				err, sizeof(err)) == 0);
+	CHECK(rime_registry_add(&paths, "nixpkgs", "nixpkgs://",
+				err, sizeof(err)) == 0);
+	CHECK(rime_registry_add_typed(&paths, "bad", "brew://",
+				      RIME_REGISTRY_HTTP,
+				      err, sizeof(err)) < 0);
+
+	CHECK(rime_registry_list(&paths, &entries, &count,
+				 err, sizeof(err)) == 0);
+	CHECK(count == 2);
+	CHECK(strcmp(entries[0].name, "brew") == 0);
+	CHECK(entries[0].type == RIME_REGISTRY_BREW);
+	CHECK(strcmp(entries[1].name, "nixpkgs") == 0);
+	CHECK(entries[1].type == RIME_REGISTRY_NIXPKGS);
+	rime_registry_entries_free(entries, count);
+	entries = NULL;
+	count = 0;
+
+	CHECK(rime_registry_sync_remote(&paths, NULL, err, sizeof(err)) == 0);
+	CHECK(rime_registry_update_all(&paths, &results, &res_count,
+				       err, sizeof(err)) == 0);
+	CHECK(res_count == 2);
+	for (i = 0; i < res_count; i++) {
+		CHECK(results[i].kind == RIME_UPDATE_REMOTE);
+		CHECK(results[i].status == RIME_UPDATE_UP_TO_DATE);
+		if (strcmp(results[i].name, "brew") == 0)
+			saw_brew = true;
+		if (strcmp(results[i].name, "nixpkgs") == 0)
+			saw_nix = true;
+	}
+	CHECK(saw_brew);
+	CHECK(saw_nix);
+
+out:
+	rime_update_results_free(results, res_count);
+	rime_registry_entries_free(entries, count);
+	(void)unsetenv("RIME_USER_ROOT");
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -1109,7 +1169,8 @@ int main(void)
 	    test_vendored_parsers() < 0 ||
 	    test_registry(tmp_root) < 0 ||
 	    test_registry_remote_and_resolve(tmp_root) < 0 ||
-	    test_registry_update_all(tmp_root) < 0) {
+	    test_registry_update_all(tmp_root) < 0 ||
+	    test_registry_provider_types(tmp_root) < 0) {
 		ret = 1;
 	}
 

@@ -22,6 +22,7 @@
 
 struct cli_opts {
 	enum rime_scope scope;
+	const char *type_str;
 	bool json;
 	bool force;
 	bool zap;
@@ -127,6 +128,16 @@ static int parse_common_flags(int argc, char **argv, int start_idx,
 				goto out;
 			}
 			i++;
+		} else if (strncmp(arg, "--type=", 7) == 0) {
+			opts->type_str = arg + 7;
+		} else if (strcmp(arg, "--type") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(err,
+					"rime: --type requires 'http', 'brew', or 'nixpkgs'\n");
+				ret = -EINVAL;
+				goto out;
+			}
+			opts->type_str = argv[++i];
 		} else if (arg[0] == '-') {
 			fprintf(err, "rime: unknown option '%s'\n", arg);
 			ret = -EINVAL;
@@ -161,6 +172,10 @@ static int validate_cmd_flags(const struct cli_opts *opts,
 	} else if (opts->no_quarantine && !allow_no_quarantine) {
 		fprintf(err,
 			"rime: --no-quarantine is only supported with 'install'\n");
+		ret = -EINVAL;
+	} else if (opts->type_str) {
+		fprintf(err,
+			"rime: --type is only supported with 'registry add'\n");
 		ret = -EINVAL;
 	}
 
@@ -1734,7 +1749,7 @@ static void print_registry_usage(FILE *out)
 {
 	fprintf(out,
 		"Usage:\n"
-		"  rime registry add <name> <url> [--scope=user|global]\n"
+		"  rime registry add <name> <url> [--type=http|brew|nixpkgs] [--scope=user|global]\n"
 		"  rime registry remove <name> [--scope=user|global]\n"
 		"  rime registry list [--scope=user|global] [--json]\n");
 }
@@ -1793,8 +1808,24 @@ static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
 			ret = -EINVAL;
 			goto out;
 		}
-		ret = rime_registry_add(&paths, pos[1], pos[2],
-					errbuf, sizeof(errbuf));
+		if (opts.type_str) {
+			enum rime_registry_type reg_type;
+
+			if (rime_registry_type_from_str(opts.type_str,
+						       &reg_type) < 0) {
+				fprintf(err,
+					"rime registry add: invalid type '%s' (expected http, brew, or nixpkgs)\n",
+					opts.type_str);
+				ret = -EINVAL;
+				goto out;
+			}
+			ret = rime_registry_add_typed(&paths, pos[1], pos[2],
+						      reg_type,
+						      errbuf, sizeof(errbuf));
+		} else {
+			ret = rime_registry_add(&paths, pos[1], pos[2],
+						errbuf, sizeof(errbuf));
+		}
 		if (ret < 0) {
 			fprintf(err, "rime registry add: %s\n",
 				errbuf[0] ? errbuf : strerror(-ret));
@@ -1802,6 +1833,12 @@ static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
 		}
 		fprintf(out, "Added registry '%s' (%s)\n", pos[1], pos[2]);
 	} else if (strcmp(pos[0], "remove") == 0) {
+		if (opts.type_str) {
+			fprintf(err,
+				"rime registry remove: --type is only supported for 'add'\n");
+			ret = -EINVAL;
+			goto out;
+		}
 		if (opts.json) {
 			fprintf(err,
 				"rime registry remove: --json is only supported for 'list'\n");
@@ -1826,6 +1863,13 @@ static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
 		struct rime_registry_entry *entries = NULL;
 		size_t count = 0;
 		size_t i;
+
+		if (opts.type_str) {
+			fprintf(err,
+				"rime registry list: --type is only supported for 'add'\n");
+			ret = -EINVAL;
+			goto out;
+		}
 
 		if (n_pos != 1) {
 			fprintf(err,
@@ -1861,6 +1905,8 @@ static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
 							       entries[i].name) ||
 				    !yyjson_mut_obj_add_strcpy(doc, obj, "url",
 							       entries[i].url) ||
+				    !yyjson_mut_obj_add_strcpy(doc, obj, "type",
+							       rime_registry_type_str(entries[i].type)) ||
 				    !yyjson_mut_obj_add_bool(doc, obj, "enabled",
 							     entries[i].enabled) ||
 				    !yyjson_mut_arr_append(arr, obj)) {
@@ -1884,8 +1930,9 @@ static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
 				fprintf(out, "No remote registries configured.\n");
 			} else {
 				for (i = 0; i < count; i++) {
-					fprintf(out, "%s\t%s\t%s\n",
+					fprintf(out, "%s\t%s\t%s\t%s\n",
 						entries[i].name,
+						rime_registry_type_str(entries[i].type),
 						entries[i].enabled ? "enabled" : "disabled",
 						entries[i].url);
 				}
