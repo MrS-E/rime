@@ -2,6 +2,7 @@
 #include "core/hash.h"
 #include "core/proc.h"
 #include "core/scope.h"
+#include "registry/registry.h"
 #include "tomlc99/toml.h"
 #include "yyjson/yyjson.h"
 
@@ -74,6 +75,14 @@ static int test_scope_paths(const char *tmp_root)
 	CHECK(strcmp(user_paths.db_path, expected) == 0);
 	snprintf(expected, sizeof(expected), "%s/user_root/Applications", tmp_root);
 	CHECK(strcmp(user_paths.apps_dir, expected) == 0);
+	snprintf(expected, sizeof(expected), "%s/user_root/registry", tmp_root);
+	CHECK(strcmp(user_paths.registry_dir, expected) == 0);
+	snprintf(expected, sizeof(expected), "%s/user_root/registry/local", tmp_root);
+	CHECK(strcmp(user_paths.local_registry_dir, expected) == 0);
+	snprintf(expected, sizeof(expected), "%s/user_root/registry/registries.toml", tmp_root);
+	CHECK(strcmp(user_paths.registries_conf, expected) == 0);
+	snprintf(expected, sizeof(expected), "%s/user_root/cache/registries", tmp_root);
+	CHECK(strcmp(user_paths.registry_cache_dir, expected) == 0);
 
 	CHECK(rime_paths_init(&global_paths, RIME_SCOPE_GLOBAL) == 0);
 	snprintf(expected, sizeof(expected), "%s/global_root/store", tmp_root);
@@ -85,6 +94,9 @@ static int test_scope_paths(const char *tmp_root)
 	CHECK(rime_fs_exists(user_paths.var_dir, &exists) == 0 && exists);
 	CHECK(rime_fs_exists(user_paths.cache_dir, &exists) == 0 && exists);
 	CHECK(rime_fs_exists(user_paths.apps_dir, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(user_paths.registry_dir, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(user_paths.local_registry_dir, &exists) == 0 && exists);
+	CHECK(rime_fs_exists(user_paths.registry_cache_dir, &exists) == 0 && exists);
 
 	CHECK(rime_scope_opposite(RIME_SCOPE_USER) == RIME_SCOPE_GLOBAL);
 	CHECK(rime_scope_opposite(RIME_SCOPE_GLOBAL) == RIME_SCOPE_USER);
@@ -384,6 +396,443 @@ out:
 	return ret;
 }
 
+static int test_registry(const char *tmp_root)
+{
+	int ret = 0;
+	struct rime_paths paths;
+	char reg_root[PATH_MAX];
+	struct rime_registry_entry *entries = NULL;
+	size_t count = 0;
+	char err[256];
+	char out_path[PATH_MAX];
+	char small_buf[4];
+	char **local_names = NULL;
+	size_t local_count = 0;
+	char bad_dir[PATH_MAX];
+	char bad_link[PATH_MAX];
+	char pkg_path[PATH_MAX];
+	bool exists = false;
+	static const char valid_recipe[] =
+		"[package]\n"
+		"name = \"libsigc++\"\n"
+		"kind = \"cli\"\n"
+		"upstream_version = \"3.6.0\"\n"
+		"\n"
+		"[source]\n"
+		"url = \"https://example.com/libsigc++-3.6.0.tar.xz\"\n"
+		"sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+		"\n"
+		"[build]\n"
+		"preset = \"meson\"\n"
+		"\n"
+		"[outputs]\n"
+		"bins = [\"sigc\"]\n";
+
+	snprintf(reg_root, sizeof(reg_root), "%s/reg_test", tmp_root);
+	CHECK(setenv("RIME_USER_ROOT", reg_root, 1) == 0);
+	CHECK(rime_paths_init(&paths, RIME_SCOPE_USER) == 0);
+	CHECK(rime_paths_ensure_dirs(&paths) == 0);
+
+	/* Missing config yields empty list */
+	CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == 0);
+	CHECK(count == 0);
+
+	/* Invalid URLs rejected */
+	CHECK(rime_registry_add(&paths, "bad", "https://x/\nfoo", err, sizeof(err)) == -EINVAL);
+	CHECK(rime_registry_add(&paths, "bad", "ftp://example.com/reg", err, sizeof(err)) == -EINVAL);
+
+	/* Add, duplicate, list, remove */
+	CHECK(rime_registry_add(&paths, "official", "https://example.com/rime", err, sizeof(err)) == 0);
+	CHECK(rime_registry_add(&paths, "official", "https://example.com/rime", err, sizeof(err)) == -EEXIST);
+	CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == 0);
+	CHECK(count == 1);
+	CHECK(strcmp(entries[0].name, "official") == 0);
+	CHECK(strcmp(entries[0].url, "https://example.com/rime") == 0);
+	CHECK(entries[0].enabled == true);
+	rime_registry_entries_free(entries, count);
+	entries = NULL;
+	count = 0;
+
+	CHECK(rime_registry_remove(&paths, "official", err, sizeof(err)) == 0);
+	CHECK(rime_registry_remove(&paths, "official", err, sizeof(err)) == -ENOENT);
+
+	/* Invalid config on read: unsafe name, duplicate, invalid URL or enabled */
+	{
+		static const char bad_name_conf[] =
+			"[[registry]]\nname = \"../../evil\"\nurl = \"https://example.com\"\n";
+		static const char dup_conf[] =
+			"[[registry]]\nname = \"dup\"\nurl = \"https://a.com\"\n"
+			"[[registry]]\nname = \"dup\"\nurl = \"https://b.com\"\n";
+		static const char bad_url_conf[] =
+			"[[registry]]\nname = \"bad-url\"\nurl = \"ftp://example.com\"\n";
+		static const char bad_url_control_conf[] =
+			"[[registry]]\nname = \"bad-url\"\nurl = \"https://example.com/\\npath\"\n";
+		static const char bad_en_conf[] =
+			"[[registry]]\nname = \"ok\"\nurl = \"https://a.com\"\nenabled = \"no\"\n";
+		static const char bad_en_array_conf[] =
+			"[[registry]]\nname = \"ok\"\nurl = \"https://a.com\"\nenabled = [true]\n";
+		static const char bad_en_table_conf[] =
+			"[[registry]]\nname = \"ok\"\nurl = \"https://a.com\"\nenabled = { value = true }\n";
+		static const char bad_top_level_conf[] = "registry = 5\n";
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf, bad_name_conf,
+						strlen(bad_name_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf, dup_conf,
+						strlen(dup_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf, bad_url_conf,
+						strlen(bad_url_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf,
+						bad_url_control_conf,
+						strlen(bad_url_control_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf, bad_en_conf,
+						strlen(bad_en_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf,
+						bad_en_array_conf,
+						strlen(bad_en_array_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf,
+						bad_en_table_conf,
+						strlen(bad_en_table_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf,
+						bad_top_level_conf,
+						strlen(bad_top_level_conf), 0644) == 0);
+		CHECK(rime_registry_list(&paths, &entries, &count, err, sizeof(err)) == -EINVAL);
+	}
+
+	/* local_add: out_cap too small must fail before writing file */
+	CHECK(rime_registry_local_add(&paths, valid_recipe, small_buf,
+				      sizeof(small_buf), err, sizeof(err)) == -ENAMETOOLONG);
+	snprintf(pkg_path, sizeof(pkg_path), "%s/libsigc++.toml",
+		 paths.local_registry_dir);
+	CHECK(rime_fs_exists(pkg_path, &exists) == 0 && !exists);
+
+	/* local_add: valid '+' package name */
+	CHECK(rime_registry_local_add(&paths, valid_recipe, out_path,
+				      sizeof(out_path), err, sizeof(err)) == 0);
+	CHECK(strcmp(out_path, pkg_path) == 0);
+
+	/* local_list: ignores directories and symlinks */
+	snprintf(bad_dir, sizeof(bad_dir), "%s/adir.toml", paths.local_registry_dir);
+	CHECK(rime_fs_mkdir_p(bad_dir, 0755) == 0);
+	snprintf(bad_link, sizeof(bad_link), "%s/link.toml", paths.local_registry_dir);
+	CHECK(symlink("/etc/hosts", bad_link) == 0);
+
+	CHECK(rime_registry_local_list(&paths, &local_names, &local_count,
+				       err, sizeof(err)) == 0);
+	CHECK(local_count == 1);
+	CHECK(strcmp(local_names[0], "libsigc++") == 0);
+
+out:
+	rime_registry_entries_free(entries, count);
+	rime_registry_local_list_free(local_names, local_count);
+	(void)unsetenv("RIME_USER_ROOT");
+	return ret;
+}
+
+static int test_registry_remote_and_resolve(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char remote_dir[PATH_MAX];
+	char remote_recipes_dir[PATH_MAX];
+	char remote_url[PATH_MAX + 16];
+	char index_path[PATH_MAX];
+	char recipe_path[PATH_MAX];
+	char cached_index[PATH_MAX];
+	char resolved[PATH_MAX];
+	char err[512] = { 0 };
+	struct rime_paths paths;
+	char sha_jq[RIME_SHA256_HEX_LEN + 1];
+	char index_json[2048];
+	static const char jq_recipe[] =
+		"[package]\n"
+		"name = \"jq\"\n"
+		"upstream_version = \"1.7.1\"\n"
+		"kind = \"cli\"\n"
+		"[source]\n"
+		"url = \"https://example.com/jq-1.7.1.tar.gz\"\n"
+		"sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+		"[build]\n"
+		"preset = \"meson\"\n"
+		"[outputs]\n"
+		"bins = [\"jq\"]\n";
+	static const char local_jq_recipe[] =
+		"[package]\n"
+		"name = \"jq\"\n"
+		"upstream_version = \"1.7.0\"\n"
+		"kind = \"cli\"\n"
+		"[source]\n"
+		"url = \"https://example.com/jq-1.7.0.tar.gz\"\n"
+		"sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+		"[build]\n"
+		"preset = \"meson\"\n"
+		"[outputs]\n"
+		"bins = [\"jq\"]\n";
+	static const char wrong_name_recipe[] =
+		"[package]\n"
+		"name = \"other\"\n"
+		"upstream_version = \"1.0.0\"\n"
+		"kind = \"cli\"\n"
+		"[source]\n"
+		"url = \"https://example.com/other.tar.gz\"\n"
+		"sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+		"[build]\n"
+		"preset = \"meson\"\n"
+		"[outputs]\n"
+		"bins = [\"other\"]\n";
+
+	snprintf(user_root, sizeof(user_root), "%s/reg_remote_user", tmp_root);
+	snprintf(remote_dir, sizeof(remote_dir), "%s/remote_reg", tmp_root);
+	snprintf(remote_recipes_dir, sizeof(remote_recipes_dir),
+		 "%s/recipes", remote_dir);
+	snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
+	snprintf(index_path, sizeof(index_path), "%s/index.json", remote_dir);
+
+	CHECK(setenv("RIME_USER_ROOT", user_root, 1) == 0);
+	CHECK(rime_paths_init(&paths, RIME_SCOPE_USER) == 0);
+	CHECK(rime_paths_ensure_dirs(&paths) == 0);
+	CHECK(rime_fs_mkdir_p(remote_recipes_dir, 0755) == 0);
+
+	/* Write valid remote recipes */
+	snprintf(recipe_path, sizeof(recipe_path), "%s/jq.toml",
+		 remote_recipes_dir);
+	CHECK(rime_fs_write_file_atomic(recipe_path, jq_recipe,
+					strlen(jq_recipe), 0644) == 0);
+	CHECK(rime_sha256_buf(jq_recipe, strlen(jq_recipe), sha_jq) == 0);
+
+	snprintf(recipe_path, sizeof(recipe_path), "%s/badhash.toml",
+		 remote_recipes_dir);
+	CHECK(rime_fs_write_file_atomic(recipe_path, jq_recipe,
+					strlen(jq_recipe), 0644) == 0);
+
+	snprintf(recipe_path, sizeof(recipe_path), "%s/wrongname.toml",
+		 remote_recipes_dir);
+	CHECK(rime_fs_write_file_atomic(recipe_path, wrong_name_recipe,
+					strlen(wrong_name_recipe), 0644) == 0);
+
+	snprintf(index_json, sizeof(index_json),
+		 "{\n"
+		 "  \"version\": 1,\n"
+		 "  \"packages\": [\n"
+		 "    {\"name\": \"jq\", \"version\": \"1.7.1\", \"kind\": \"cli\", \"recipe_url\": \"recipes/jq.toml\", \"sha256\": \"%s\"},\n"
+		 "    {\"name\": \"badhash\", \"version\": \"1.0.0\", \"kind\": \"cli\", \"recipe_url\": \"recipes/badhash.toml\", \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"},\n"
+		 "    {\"name\": \"wrongname\", \"version\": \"1.0.0\", \"kind\": \"cli\", \"recipe_url\": \"recipes/wrongname.toml\"}\n"
+		 "  ]\n"
+		 "}\n",
+		 sha_jq);
+	CHECK(rime_fs_write_file_atomic(index_path, index_json,
+					strlen(index_json), 0644) == 0);
+
+	CHECK(rime_registry_add(&paths, "mock", remote_url,
+				err, sizeof(err)) == 0);
+
+	/* Sync remote index */
+	CHECK(rime_registry_sync_remote(&paths, "mock", err, sizeof(err)) == 0);
+	snprintf(cached_index, sizeof(cached_index), "%s/mock/index.json",
+		 paths.registry_cache_dir);
+	{
+		bool exists = false;
+		CHECK(rime_fs_exists(cached_index, &exists) == 0 && exists);
+	}
+
+	/* Stale cache safety: invalid index.json must fail without overwriting cache */
+	{
+		static const char bad_traversal_index[] =
+			"{\"version\":1,\"packages\":[{\"name\":\"jq\",\"version\":\"1\",\"recipe_url\":\"../secret.toml\"}]}";
+		char *cached_buf = NULL;
+		size_t cached_len = 0;
+
+		CHECK(rime_fs_write_file_atomic(index_path, bad_traversal_index,
+						strlen(bad_traversal_index),
+						0644) == 0);
+		CHECK(rime_registry_sync_remote(&paths, "mock",
+						err, sizeof(err)) == -EINVAL);
+		CHECK(rime_fs_read_file(cached_index, &cached_buf,
+					&cached_len) == 0);
+		CHECK(cached_len == strlen(index_json));
+		free(cached_buf);
+
+		/* Restore valid index */
+		CHECK(rime_fs_write_file_atomic(index_path, index_json,
+						strlen(index_json), 0644) == 0);
+	}
+
+	/* Remote resolution */
+	CHECK(rime_registry_resolve(&paths, "jq", resolved, sizeof(resolved),
+				    err, sizeof(err)) == 0);
+	CHECK(strstr(resolved, "/mock/recipes/jq.toml") != NULL);
+
+	/* Digest mismatch and package.name mismatch */
+	CHECK(rime_registry_resolve(&paths, "badhash", resolved,
+				    sizeof(resolved), err, sizeof(err)) == -EIO);
+	CHECK(rime_registry_resolve(&paths, "wrongname", resolved,
+				    sizeof(resolved), err, sizeof(err)) == -EINVAL);
+	CHECK(rime_registry_resolve(&paths, "nonexistent", resolved,
+				    sizeof(resolved), err, sizeof(err)) == -ENOENT);
+
+	/* Local-first precedence */
+	CHECK(rime_registry_local_add(&paths, local_jq_recipe, NULL, 0,
+				      err, sizeof(err)) == 0);
+	CHECK(rime_registry_resolve(&paths, "jq", resolved, sizeof(resolved),
+				    err, sizeof(err)) == 0);
+	CHECK(strstr(resolved, "/registry/local/jq.toml") != NULL);
+
+	/* Schema validation failures */
+	{
+		static const char bad_ver_str[] =
+			"{\"version\":\"1\",\"packages\":[]}";
+		static const char bad_ver_num[] =
+			"{\"version\":2,\"packages\":[]}";
+		static const char missing_pkgs[] =
+			"{\"version\":1}";
+
+		CHECK(rime_fs_write_file_atomic(index_path, bad_ver_str,
+						strlen(bad_ver_str),
+						0644) == 0);
+		CHECK(rime_registry_sync_remote(&paths, "mock",
+						err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(index_path, bad_ver_num,
+						strlen(bad_ver_num),
+						0644) == 0);
+		CHECK(rime_registry_sync_remote(&paths, "mock",
+						err, sizeof(err)) == -EINVAL);
+
+		CHECK(rime_fs_write_file_atomic(index_path, missing_pkgs,
+						strlen(missing_pkgs),
+						0644) == 0);
+		CHECK(rime_registry_sync_remote(&paths, "mock",
+						err, sizeof(err)) == -EINVAL);
+	}
+
+	/* Absolute recipe_url scheme restriction */
+	{
+		static const char scheme_mismatch_index[] =
+			"{\"version\":1,\"packages\":[{\"name\":\"jq\",\"version\":\"1.7.1\",\"recipe_url\":\"https://example.com/jq.toml\"}]}";
+
+		CHECK(rime_fs_write_file_atomic(index_path,
+						scheme_mismatch_index,
+						strlen(scheme_mismatch_index),
+						0644) == 0);
+		CHECK(rime_registry_sync_remote(&paths, "mock",
+						err, sizeof(err)) == -EINVAL);
+	}
+
+	/* Multi-registry resolution: disabled, unreachable, and first-wins */
+	{
+		char reg1_dir[PATH_MAX];
+		char reg1_recipes[PATH_MAX];
+		char reg1_index[PATH_MAX];
+		char reg1_url[PATH_MAX + 16];
+		char reg2_dir[PATH_MAX];
+		char reg2_recipes[PATH_MAX];
+		char reg2_index[PATH_MAX];
+		char reg2_url[PATH_MAX + 16];
+		char reg_toml[4096];
+		static const char foo_recipe[] =
+			"[package]\n"
+			"name = \"foo\"\n"
+			"upstream_version = \"1.0.0\"\n"
+			"kind = \"cli\"\n"
+			"[source]\n"
+			"url = \"https://example.com/foo.tar.gz\"\n"
+			"sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n"
+			"[build]\n"
+			"preset = \"meson\"\n"
+			"[outputs]\n"
+			"bins = [\"foo\"]\n";
+		static const char foo_index[] =
+			"{\"version\":1,\"packages\":[{\"name\":\"foo\",\"version\":\"1.0.0\",\"kind\":\"cli\",\"recipe_url\":\"recipes/foo.toml\"}]}";
+
+		snprintf(reg1_dir, sizeof(reg1_dir), "%s/reg1", tmp_root);
+		snprintf(reg1_recipes, sizeof(reg1_recipes), "%s/recipes",
+			 reg1_dir);
+		snprintf(reg1_index, sizeof(reg1_index), "%s/index.json",
+			 reg1_dir);
+		snprintf(reg1_url, sizeof(reg1_url), "file://%s", reg1_dir);
+
+		snprintf(reg2_dir, sizeof(reg2_dir), "%s/reg2", tmp_root);
+		snprintf(reg2_recipes, sizeof(reg2_recipes), "%s/recipes",
+			 reg2_dir);
+		snprintf(reg2_index, sizeof(reg2_index), "%s/index.json",
+			 reg2_dir);
+		snprintf(reg2_url, sizeof(reg2_url), "file://%s", reg2_dir);
+
+		CHECK(rime_fs_mkdir_p(reg1_recipes, 0755) == 0);
+		CHECK(rime_fs_mkdir_p(reg2_recipes, 0755) == 0);
+		snprintf(recipe_path, sizeof(recipe_path), "%s/foo.toml",
+			 reg1_recipes);
+		CHECK(rime_fs_write_file_atomic(recipe_path, foo_recipe,
+						strlen(foo_recipe),
+						0644) == 0);
+		snprintf(recipe_path, sizeof(recipe_path), "%s/foo.toml",
+			 reg2_recipes);
+		CHECK(rime_fs_write_file_atomic(recipe_path, foo_recipe,
+						strlen(foo_recipe),
+						0644) == 0);
+		CHECK(rime_fs_write_file_atomic(reg1_index, foo_index,
+						strlen(foo_index), 0644) == 0);
+		CHECK(rime_fs_write_file_atomic(reg2_index, foo_index,
+						strlen(foo_index), 0644) == 0);
+
+		/*
+		 * Order:
+		 * 1. disabled_reg (disabled = true? no, enabled = false)
+		 * 2. down_reg (unreachable file:// path)
+		 * 3. reg1 (has foo)
+		 * 4. reg2 (also has foo -> reg1 must win)
+		 */
+		snprintf(reg_toml, sizeof(reg_toml),
+			 "[[registry]]\n"
+			 "name = \"disabled_reg\"\n"
+			 "url = \"%s\"\n"
+			 "enabled = false\n\n"
+			 "[[registry]]\n"
+			 "name = \"down_reg\"\n"
+			 "url = \"file://%s/does_not_exist\"\n"
+			 "enabled = true\n\n"
+			 "[[registry]]\n"
+			 "name = \"reg1\"\n"
+			 "url = \"%s\"\n"
+			 "enabled = true\n\n"
+			 "[[registry]]\n"
+			 "name = \"reg2\"\n"
+			 "url = \"%s\"\n"
+			 "enabled = true\n",
+			 reg2_url, tmp_root, reg1_url, reg2_url);
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf, reg_toml,
+						strlen(reg_toml), 0644) == 0);
+
+		CHECK(rime_registry_resolve(&paths, "foo", resolved,
+					    sizeof(resolved),
+					    err, sizeof(err)) == 0);
+		CHECK(strstr(resolved, "/reg1/recipes/foo.toml") != NULL);
+
+		/* Missing package reports diagnostic including skipped down_reg */
+		CHECK(rime_registry_resolve(&paths, "missingpkg", resolved,
+					    sizeof(resolved),
+					    err, sizeof(err)) == -ENOENT);
+		CHECK(strstr(err, "down_reg") != NULL);
+	}
+
+out:
+	(void)unsetenv("RIME_USER_ROOT");
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -399,7 +848,9 @@ int main(void)
 	    test_sha256(tmp_root) < 0 ||
 	    test_fs_ops(tmp_root) < 0 ||
 	    test_proc_spawn(tmp_root) < 0 ||
-	    test_vendored_parsers() < 0) {
+	    test_vendored_parsers() < 0 ||
+	    test_registry(tmp_root) < 0 ||
+	    test_registry_remote_and_resolve(tmp_root) < 0) {
 		ret = 1;
 	}
 

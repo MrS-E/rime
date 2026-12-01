@@ -7,6 +7,7 @@
 #include "core/scope.h"
 #include "db/db.h"
 #include "recipe/recipe.h"
+#include "registry/registry.h"
 #include "store/store.h"
 #include "yyjson/yyjson.h"
 
@@ -911,6 +912,9 @@ static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 	size_t n_pos = 0;
 	struct rime_paths paths;
 	struct rime_recipe rec;
+	char resolved_path[PATH_MAX];
+	const char *recipe_path = pos[0];
+	struct stat st;
 	char err_buf[512] = { 0 };
 
 	ret = parse_common_flags(argc, argv, 2, &opts, pos, 1, &n_pos, err);
@@ -942,8 +946,30 @@ static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 		goto out;
 	}
 
+	recipe_path = pos[0];
+	{
+		size_t arg_len = strlen(pos[0]);
+		bool is_reg = (stat(pos[0], &st) == 0 && S_ISREG(st.st_mode));
+		bool looks_like_path = (strchr(pos[0], '/') != NULL ||
+					(arg_len >= 5 &&
+					 strcmp(pos[0] + arg_len - 5, ".toml") == 0));
+
+		if (!is_reg && !looks_like_path) {
+			ret = rime_registry_resolve(&paths, pos[0],
+						    resolved_path,
+						    sizeof(resolved_path),
+						    err_buf, sizeof(err_buf));
+			if (ret < 0) {
+				fprintf(err, "rime: install failed: %s\n",
+					err_buf[0] ? err_buf : strerror(-ret));
+				goto out;
+			}
+			recipe_path = resolved_path;
+		}
+	}
+
 	rime_recipe_init(&rec, RIME_RECIPE_CLI);
-	ret = rime_recipe_load_file(pos[0], &rec, err_buf, sizeof(err_buf));
+	ret = rime_recipe_load_file(recipe_path, &rec, err_buf, sizeof(err_buf));
 	if (ret < 0) {
 		rime_recipe_free(&rec);
 		fprintf(err, "rime: install failed: %s\n",
@@ -953,7 +979,7 @@ static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 
 	if (rec.package.kind == RIME_RECIPE_CASK) {
 		rime_recipe_free(&rec);
-		ret = rime_cask_install_recipe_file(&paths, pos[0],
+		ret = rime_cask_install_recipe_file(&paths, recipe_path,
 						    opts.force,
 						    opts.no_quarantine,
 						    err_buf, sizeof(err_buf));
@@ -965,7 +991,8 @@ static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 			ret = -EINVAL;
 			goto out;
 		}
-		ret = rime_store_install_recipe_file(&paths, pos[0], opts.force,
+		ret = rime_store_install_recipe_file(&paths, recipe_path,
+						     opts.force,
 						     err_buf, sizeof(err_buf));
 	}
 
