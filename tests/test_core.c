@@ -833,6 +833,217 @@ out:
 	return ret;
 }
 
+static int test_registry_update_all(const char *tmp_root)
+{
+	int ret = 0;
+	char user_root[PATH_MAX];
+	char remote_dir[PATH_MAX];
+	char remote_url[PATH_MAX + 16];
+	char index_path[PATH_MAX];
+	char nix_path[PATH_MAX];
+	char local_nix_recipe[PATH_MAX];
+	char err[256] = { 0 };
+	struct rime_paths paths;
+	struct rime_update_result *results = NULL;
+	size_t count = 0;
+	size_t i;
+	static const char no_origin_recipe[] =
+		"[package]\n"
+		"name = \"plain\"\n"
+		"upstream_version = \"1.0.0\"\n"
+		"kind = \"cli\"\n"
+		"[source]\n"
+		"url = \"https://example.com/plain.tar.gz\"\n"
+		"sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+		"[build]\n"
+		"preset = \"meson\"\n"
+		"[outputs]\n"
+		"bins = [\"plain\"]\n";
+	static const char index_v1[] =
+		"{\"version\":1,\"packages\":[]}\n";
+
+	snprintf(user_root, sizeof(user_root), "%s/reg_update_user", tmp_root);
+	snprintf(remote_dir, sizeof(remote_dir), "%s/reg_update_remote", tmp_root);
+	snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
+	snprintf(index_path, sizeof(index_path), "%s/index.json", remote_dir);
+	snprintf(nix_path, sizeof(nix_path), "%s/demo.nix", tmp_root);
+
+	CHECK(setenv("RIME_USER_ROOT", user_root, 1) == 0);
+	CHECK(rime_paths_init(&paths, RIME_SCOPE_USER) == 0);
+	CHECK(rime_paths_ensure_dirs(&paths) == 0);
+	CHECK(rime_fs_mkdir_p(remote_dir, 0755) == 0);
+
+	CHECK(rime_fs_write_file_atomic(index_path, index_v1,
+					strlen(index_v1), 0644) == 0);
+	CHECK(rime_registry_add(&paths, "mock", remote_url,
+				err, sizeof(err)) == 0);
+	CHECK(rime_registry_local_add(&paths, no_origin_recipe, NULL, 0,
+				      err, sizeof(err)) == 0);
+
+	/* Nix recipe with nixpkgs importer */
+	{
+		char nix_buf[1024];
+		snprintf(nix_buf, sizeof(nix_buf),
+			 "{ stdenv, fetchurl }:\n"
+			 "stdenv.mkDerivation rec {\n"
+			 "  pname = \"demo\";\n"
+			 "  version = \"1.0.0\";\n"
+			 "  src = fetchurl {\n"
+			 "    url = \"https://example.com/demo-1.0.0.tar.gz\";\n"
+			 "    sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\";\n"
+			 "  };\n"
+			 "}\n");
+		CHECK(rime_fs_write_file_atomic(nix_path, nix_buf,
+						strlen(nix_buf), 0644) == 0);
+
+		char recipe_buf[4096];
+		snprintf(recipe_buf, sizeof(recipe_buf),
+			 "[package]\n"
+			 "name = \"demo\"\n"
+			 "upstream_version = \"1.0.0\"\n"
+			 "kind = \"cli\"\n"
+			 "[source]\n"
+			 "url = \"https://example.com/demo-1.0.0.tar.gz\"\n"
+			 "sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+			 "importer = \"nixpkgs\"\n"
+			 "origin_ref = \"%s\"\n"
+			 "[build]\n"
+			 "preset = \"make\"\n"
+			 "[outputs]\n"
+			 "bins = [\"demo\"]\n",
+			 nix_path);
+		CHECK(rime_registry_local_add(&paths, recipe_buf,
+					      local_nix_recipe,
+					      sizeof(local_nix_recipe),
+					      err, sizeof(err)) == 0);
+	}
+
+	/* First update: remote synced, demo up_to_date, plain skipped */
+	CHECK(rime_registry_update_all(&paths, &results, &count,
+				       err, sizeof(err)) == 0);
+	CHECK(count == 3);
+	for (i = 0; i < count; i++) {
+		if (results[i].kind == RIME_UPDATE_REMOTE) {
+			CHECK(results[i].status == RIME_UPDATE_UPDATED);
+		} else if (strcmp(results[i].name, "plain") == 0) {
+			CHECK(results[i].status == RIME_UPDATE_SKIPPED);
+		} else if (strcmp(results[i].name, "demo") == 0) {
+			CHECK(results[i].status == RIME_UPDATE_UP_TO_DATE);
+		}
+	}
+	rime_update_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Second update: remote unchanged -> up_to_date; bump nix version -> updated */
+	{
+		char nix_buf[1024];
+		snprintf(nix_buf, sizeof(nix_buf),
+			 "{ stdenv, fetchurl }:\n"
+			 "stdenv.mkDerivation rec {\n"
+			 "  pname = \"demo\";\n"
+			 "  version = \"1.1.0\";\n"
+			 "  src = fetchurl {\n"
+			 "    url = \"https://example.com/demo-1.1.0.tar.gz\";\n"
+			 "    sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\";\n"
+			 "  };\n"
+			 "}\n");
+		CHECK(rime_fs_write_file_atomic(nix_path, nix_buf,
+						strlen(nix_buf), 0644) == 0);
+	}
+	CHECK(rime_registry_update_all(&paths, &results, &count,
+				       err, sizeof(err)) == 0);
+	for (i = 0; i < count; i++) {
+		if (results[i].kind == RIME_UPDATE_REMOTE) {
+			CHECK(results[i].status == RIME_UPDATE_UP_TO_DATE);
+		} else if (strcmp(results[i].name, "demo") == 0) {
+			CHECK(results[i].status == RIME_UPDATE_UPDATED);
+			CHECK(strcmp(results[i].old_version, "1.0.0") == 0);
+			CHECK(strcmp(results[i].new_version, "1.1.0") == 0);
+		}
+	}
+	rime_update_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Name mismatch rejection */
+	{
+		char nix_buf[1024];
+		snprintf(nix_buf, sizeof(nix_buf),
+			 "{ stdenv, fetchurl }:\n"
+			 "stdenv.mkDerivation rec {\n"
+			 "  pname = \"renamed\";\n"
+			 "  version = \"2.0.0\";\n"
+			 "  src = fetchurl {\n"
+			 "    url = \"https://example.com/demo-2.0.0.tar.gz\";\n"
+			 "    sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\";\n"
+			 "  };\n"
+			 "}\n");
+		CHECK(rime_fs_write_file_atomic(nix_path, nix_buf,
+						strlen(nix_buf), 0644) == 0);
+	}
+	CHECK(rime_registry_update_all(&paths, &results, &count,
+				       err, sizeof(err)) == 0);
+	for (i = 0; i < count; i++) {
+		if (strcmp(results[i].name, "demo") == 0)
+			CHECK(results[i].status == RIME_UPDATE_ERROR);
+	}
+	rime_update_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Placeholder downgrade blocked */
+	{
+		char nix_buf[1024];
+		snprintf(nix_buf, sizeof(nix_buf),
+			 "{ stdenv, fetchurl }:\n"
+			 "stdenv.mkDerivation rec {\n"
+			 "  pname = \"demo\";\n"
+			 "  version = \"2.0.0\";\n"
+			 "  src = fetchurl {\n"
+			 "    url = \"https://example.com/demo-2.0.0.tar.gz\";\n"
+			 "  };\n"
+			 "}\n");
+		CHECK(rime_fs_write_file_atomic(nix_path, nix_buf,
+						strlen(nix_buf), 0644) == 0);
+	}
+	CHECK(rime_registry_update_all(&paths, &results, &count,
+				       err, sizeof(err)) == 0);
+	for (i = 0; i < count; i++) {
+		if (strcmp(results[i].name, "demo") == 0)
+			CHECK(results[i].status == RIME_UPDATE_ERROR);
+	}
+	rime_update_results_free(results, count);
+	results = NULL;
+	count = 0;
+
+	/* Corrupt registries.toml preserves local results + adds remote error */
+	{
+		static const char bad_conf[] = "registry = 5\n";
+		bool saw_local = false;
+		bool saw_remote_err = false;
+
+		CHECK(rime_fs_write_file_atomic(paths.registries_conf, bad_conf,
+						strlen(bad_conf), 0644) == 0);
+		CHECK(rime_registry_update_all(&paths, &results, &count,
+					       err, sizeof(err)) == 0);
+		for (i = 0; i < count; i++) {
+			if (results[i].kind == RIME_UPDATE_LOCAL)
+				saw_local = true;
+			if (results[i].kind == RIME_UPDATE_REMOTE &&
+			    results[i].status == RIME_UPDATE_ERROR)
+				saw_remote_err = true;
+		}
+		CHECK(saw_local);
+		CHECK(saw_remote_err);
+	}
+
+out:
+	rime_update_results_free(results, count);
+	(void)unsetenv("RIME_USER_ROOT");
+	return ret;
+}
+
 int main(void)
 {
 	int ret = 0;
@@ -850,7 +1061,8 @@ int main(void)
 	    test_proc_spawn(tmp_root) < 0 ||
 	    test_vendored_parsers() < 0 ||
 	    test_registry(tmp_root) < 0 ||
-	    test_registry_remote_and_resolve(tmp_root) < 0) {
+	    test_registry_remote_and_resolve(tmp_root) < 0 ||
+	    test_registry_update_all(tmp_root) < 0) {
 		ret = 1;
 	}
 
