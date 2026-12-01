@@ -922,14 +922,23 @@ static int test_registry_update_all(const char *tmp_root)
 	CHECK(rime_registry_update_all(&paths, &results, &count,
 				       err, sizeof(err)) == 0);
 	CHECK(count == 3);
-	for (i = 0; i < count; i++) {
-		if (results[i].kind == RIME_UPDATE_REMOTE) {
-			CHECK(results[i].status == RIME_UPDATE_UPDATED);
-		} else if (strcmp(results[i].name, "plain") == 0) {
-			CHECK(results[i].status == RIME_UPDATE_SKIPPED);
-		} else if (strcmp(results[i].name, "demo") == 0) {
-			CHECK(results[i].status == RIME_UPDATE_UP_TO_DATE);
+	{
+		bool saw_remote = false;
+		bool saw_plain = false;
+		bool saw_demo = false;
+		for (i = 0; i < count; i++) {
+			if (results[i].kind == RIME_UPDATE_REMOTE) {
+				CHECK(results[i].status == RIME_UPDATE_UPDATED);
+				saw_remote = true;
+			} else if (strcmp(results[i].name, "plain") == 0) {
+				CHECK(results[i].status == RIME_UPDATE_SKIPPED);
+				saw_plain = true;
+			} else if (strcmp(results[i].name, "demo") == 0) {
+				CHECK(results[i].status == RIME_UPDATE_UP_TO_DATE);
+				saw_demo = true;
+			}
 		}
+		CHECK(saw_remote && saw_plain && saw_demo);
 	}
 	rime_update_results_free(results, count);
 	results = NULL;
@@ -953,14 +962,26 @@ static int test_registry_update_all(const char *tmp_root)
 	}
 	CHECK(rime_registry_update_all(&paths, &results, &count,
 				       err, sizeof(err)) == 0);
-	for (i = 0; i < count; i++) {
-		if (results[i].kind == RIME_UPDATE_REMOTE) {
-			CHECK(results[i].status == RIME_UPDATE_UP_TO_DATE);
-		} else if (strcmp(results[i].name, "demo") == 0) {
-			CHECK(results[i].status == RIME_UPDATE_UPDATED);
-			CHECK(strcmp(results[i].old_version, "1.0.0") == 0);
-			CHECK(strcmp(results[i].new_version, "1.1.0") == 0);
+	CHECK(count == 3);
+	{
+		bool saw_remote = false;
+		bool saw_plain = false;
+		bool saw_demo = false;
+		for (i = 0; i < count; i++) {
+			if (results[i].kind == RIME_UPDATE_REMOTE) {
+				CHECK(results[i].status == RIME_UPDATE_UP_TO_DATE);
+				saw_remote = true;
+			} else if (strcmp(results[i].name, "plain") == 0) {
+				CHECK(results[i].status == RIME_UPDATE_SKIPPED);
+				saw_plain = true;
+			} else if (strcmp(results[i].name, "demo") == 0) {
+				CHECK(results[i].status == RIME_UPDATE_UPDATED);
+				CHECK(strcmp(results[i].old_version, "1.0.0") == 0);
+				CHECK(strcmp(results[i].new_version, "1.1.0") == 0);
+				saw_demo = true;
+			}
 		}
+		CHECK(saw_remote && saw_plain && saw_demo);
 	}
 	rime_update_results_free(results, count);
 	results = NULL;
@@ -984,9 +1005,22 @@ static int test_registry_update_all(const char *tmp_root)
 	}
 	CHECK(rime_registry_update_all(&paths, &results, &count,
 				       err, sizeof(err)) == 0);
-	for (i = 0; i < count; i++) {
-		if (strcmp(results[i].name, "demo") == 0)
-			CHECK(results[i].status == RIME_UPDATE_ERROR);
+	CHECK(count == 3);
+	{
+		bool saw_demo_err = false;
+		char *disk_buf = NULL;
+		size_t disk_len = 0;
+		for (i = 0; i < count; i++) {
+			if (strcmp(results[i].name, "demo") == 0) {
+				CHECK(results[i].status == RIME_UPDATE_ERROR);
+				saw_demo_err = true;
+			}
+		}
+		CHECK(saw_demo_err);
+		CHECK(rime_fs_read_file(local_nix_recipe, &disk_buf, &disk_len) == 0);
+		CHECK(strstr(disk_buf, "upstream_version = \"1.1.0\"") != NULL);
+		CHECK(strstr(disk_buf, "name = \"demo\"") != NULL);
+		free(disk_buf);
 	}
 	rime_update_results_free(results, count);
 	results = NULL;
@@ -1009,9 +1043,22 @@ static int test_registry_update_all(const char *tmp_root)
 	}
 	CHECK(rime_registry_update_all(&paths, &results, &count,
 				       err, sizeof(err)) == 0);
-	for (i = 0; i < count; i++) {
-		if (strcmp(results[i].name, "demo") == 0)
-			CHECK(results[i].status == RIME_UPDATE_ERROR);
+	CHECK(count == 3);
+	{
+		bool saw_demo_err = false;
+		char *disk_buf = NULL;
+		size_t disk_len = 0;
+		for (i = 0; i < count; i++) {
+			if (strcmp(results[i].name, "demo") == 0) {
+				CHECK(results[i].status == RIME_UPDATE_ERROR);
+				saw_demo_err = true;
+			}
+		}
+		CHECK(saw_demo_err);
+		CHECK(rime_fs_read_file(local_nix_recipe, &disk_buf, &disk_len) == 0);
+		CHECK(strstr(disk_buf, "upstream_version = \"1.1.0\"") != NULL);
+		CHECK(strstr(disk_buf, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") != NULL);
+		free(disk_buf);
 	}
 	rime_update_results_free(results, count);
 	results = NULL;
