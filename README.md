@@ -1,6 +1,6 @@
 # rime
 
-`rime` is a native C11 package manager for macOS (`arm64`) that combines Nix-style immutable, input-hashed dependency isolation with hand-writable `.toml` recipes and scoped macOS `.app`/`.pkg` management. The CLI entrypoint in `main.c` dispatches into subsystems under `src/` (`core/`, `db/`, `recipe/`, `fetch/`, `build/`, `macho/`, `store/`, `cask/`, and `import/`).
+`rime` is a native C11 package manager for macOS (`arm64`) that combines Nix-style immutable, input-hashed dependency isolation with hand-writable `.toml` recipes and scoped macOS `.app`/`.pkg` management. The CLI entrypoint in `main.c` dispatches into subsystems under `src/` (`core/`, `db/`, `recipe/`, `fetch/`, `build/`, `macho/`, `store/`, `cask/`, `import/`, and `registry/`).
 
 Traditional macOS package managers either mutate shared `/opt/homebrew/lib` trees or require learning the Nix language and runtime. `rime` keeps CLI tools isolated in content-addressed store directories with exact Mach-O library paths, while keeping GUI apps safe from `/Applications` vs. `~/Applications` collisions and Sparkle auto-update downgrades.
 
@@ -23,6 +23,85 @@ Cask installs extract `.dmg`/`.zip`/`.tar.*` archives, read `CFBundleIdentifier`
 ## Ecosystem importers
 
 `rime import brew-cask`, `rime import brew-formula` (source-only, ignoring bottles), and `rime import nix` (`tree-sitter-nix` AST extraction) emit canonical `.toml` recipes without any runtime dependency on Ruby, Python, or Nix.
+
+## How-to
+
+### 1. Configure package registries
+
+`rime` resolves package names using **local-first precedence**: it checks `<prefix>/registry/local/<pkg>.toml` first, then queries configured registries in `registries.toml` order.
+
+Add Homebrew (`brew://`), nixpkgs (`nixpkgs://`), or HTTP/file registries:
+
+```bash
+# Add Homebrew (tries formula first, falls back to cask) and nixpkgs
+rime registry add brew brew://
+rime registry add nixpkgs nixpkgs://
+
+# Add an HTTP(S) or local file:// registry serving index.json + .toml recipes
+rime registry add official https://example.com/rime-registry
+rime registry add local-mirror file:///path/to/registry
+
+# Optional: specify type explicitly (--type=http|brew|nixpkgs) or target global scope
+rime registry add custom https://example.com/reg --type=http --scope=global
+
+# List or remove registries
+rime registry list
+rime registry list --json
+rime registry remove official
+```
+
+### 2. Install packages
+
+Install by package name (resolved via local and configured registries) or directly from a `.toml` recipe file:
+
+```bash
+# Install by name (auto-imports into registry/local/<pkg>.toml on brew:// or nixpkgs:// hit)
+rime install jq
+
+# Install from an explicit recipe file
+rime install ./my-tool.toml
+
+# Install into global scope (/opt/rime and /Applications)
+rime install --scope=global some-pkg
+
+# Override cross-scope Bundle ID blocks or downgrades, or skip quarantine
+rime install --force --no-quarantine some-cask
+```
+
+### 3. Import recipes manually
+
+`rime import` generates `.toml` recipes from upstream sources. Without `-o`, it automatically saves the recipe to `<prefix>/registry/local/<name>.toml` so `rime install <name>` and `rime update` can track it:
+
+```bash
+# Auto-register into the local registry
+rime import brew-formula jq
+rime import brew-cask iterm2
+rime import nix ./hello.nix
+
+# Write to a specific file without adding to the local registry
+rime import brew-formula jq -o ./jq.toml
+```
+
+### 4. Update local origins and remote registries
+
+`rime update` polls the upstream origin (`source.importer` and `source.origin_ref`) of every recipe in `registry/local/` and syncs `index.json` for configured `http` registries (`brew://` and `nixpkgs://` entries are reported as up to date):
+
+```bash
+rime update
+rime update --json
+rime update --scope=global
+```
+
+### 5. Inspect, verify, and clean up
+
+```bash
+rime list [--scope=user|global]
+rime info <pkg> [--json]
+rime outdated
+rime verify
+rime remove <pkg> [--zap]
+rime gc
+```
 
 ## Building and testing locally
 
