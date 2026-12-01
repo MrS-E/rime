@@ -2,6 +2,9 @@
 #include "core/fs.h"
 #include "core/hash.h"
 #include "fetch/fetch.h"
+#include "import/brew_cask.h"
+#include "import/brew_formula.h"
+#include "import/nix_ast.h"
 #include "recipe/recipe.h"
 #include "tomlc99/toml.h"
 #include "yyjson/yyjson.h"
@@ -1334,5 +1337,316 @@ int rime_registry_resolve(const struct rime_paths *paths,
 
 out:
 	rime_registry_entries_free(entries, count);
+	return ret;
+}
+
+static int strcmp_nullable(const char *a, const char *b)
+{
+	if (!a && !b)
+		return 0;
+	if (!a)
+		return -1;
+	if (!b)
+		return 1;
+	return strcmp(a, b);
+}
+
+void rime_update_results_free(struct rime_update_result *results, size_t count)
+{
+	size_t i;
+
+	if (!results)
+		return;
+
+	for (i = 0; i < count; i++) {
+		free(results[i].name);
+		free(results[i].old_version);
+		free(results[i].new_version);
+		free(results[i].message);
+	}
+	free(results);
+}
+
+static int append_update_result(struct rime_update_result **arr,
+				size_t *count, size_t *cap,
+				enum rime_update_kind kind,
+				enum rime_update_status status,
+				const char *name,
+				const char *old_version,
+				const char *new_version,
+				const char *message)
+{
+	struct rime_update_result *tmp;
+	struct rime_update_result *r;
+
+	if (*count == *cap) {
+		size_t new_cap = *cap == 0 ? 8 : (*cap * 2);
+
+		tmp = realloc(*arr, new_cap * sizeof(*tmp));
+		if (!tmp)
+			return -ENOMEM;
+		*arr = tmp;
+		*cap = new_cap;
+	}
+
+	r = &(*arr)[*count];
+	memset(r, 0, sizeof(*r));
+	r->kind = kind;
+	r->status = status;
+	if (name) {
+		r->name = strdup(name);
+		if (!r->name)
+			goto oom;
+	}
+	if (old_version) {
+		r->old_version = strdup(old_version);
+		if (!r->old_version)
+			goto oom;
+	}
+	if (new_version) {
+		r->new_version = strdup(new_version);
+		if (!r->new_version)
+			goto oom;
+	}
+	if (message) {
+		r->message = strdup(message);
+		if (!r->message)
+			goto oom;
+	}
+	(*count)++;
+	return 0;
+
+oom:
+	free(r->name);
+	free(r->old_version);
+	free(r->new_version);
+	free(r->message);
+	return -ENOMEM;
+}
+
+int rime_registry_update_all(const struct rime_paths *paths,
+			     struct rime_update_result **out_results,
+			     size_t *out_count, char *err, size_t err_cap)
+{
+	char **local_names = NULL;
+	size_t local_count = 0;
+	struct rime_registry_entry *entries = NULL;
+	size_t remote_count = 0;
+	struct rime_update_result *results = NULL;
+	size_t count = 0;
+	size_t cap = 0;
+	size_t i;
+	int ret = 0;
+
+	if (!paths || !out_results || !out_count) {
+		set_err(err, err_cap, "invalid arguments");
+		return -EINVAL;
+	}
+
+	*out_results = NULL;
+	*out_count = 0;
+
+	ret = rime_registry_local_list(paths, &local_names, &local_count,
+				       err, err_cap);
+	if (ret < 0)
+		goto out;
+
+	for (i = 0; i < local_count; i++) {
+		char recipe_path[PATH_MAX];
+		char item_err[256] = { 0 };
+		struct rime_recipe old_rec;
+		struct rime_recipe new_rec;
+		char *new_toml = NULL;
+		size_t new_len = 0;
+		const char *old_ver = NULL;
+		const char *new_ver = NULL;
+		int n;
+		int r;
+
+		n = snprintf(recipe_path, sizeof(recipe_path), "%s/%s.toml",
+			     paths->local_registry_dir, local_names[i]);
+		if (n < 0 || (size_t)n >= sizeof(recipe_path)) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_ERROR,
+						   local_names[i], NULL, NULL,
+						   "recipe path too long");
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		rime_recipe_init(&old_rec, RIME_RECIPE_CLI);
+		r = rime_recipe_load_file(recipe_path, &old_rec,
+					  item_err, sizeof(item_err));
+		if (r < 0) {
+			rime_recipe_free(&old_rec);
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_ERROR,
+						   local_names[i], NULL, NULL,
+						   item_err[0] ? item_err : strerror(-r));
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		old_ver = old_rec.package.upstream_version;
+
+		if (!old_rec.source.importer ||
+		    old_rec.source.importer[0] == '\0' ||
+		    !old_rec.source.origin_ref ||
+		    old_rec.source.origin_ref[0] == '\0') {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_SKIPPED,
+						   local_names[i], old_ver, NULL,
+						   "no source.importer or source.origin_ref");
+			rime_recipe_free(&old_rec);
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		if (strcmp(old_rec.source.importer, "brew-cask") == 0) {
+			r = rime_import_brew_cask(old_rec.source.origin_ref,
+						  &new_toml, &new_len,
+						  item_err, sizeof(item_err));
+		} else if (strcmp(old_rec.source.importer, "brew-formula") == 0) {
+			r = rime_import_brew_formula(old_rec.source.origin_ref,
+						     &new_toml, &new_len,
+						     item_err, sizeof(item_err));
+		} else if (strcmp(old_rec.source.importer, "nix") == 0) {
+			r = rime_import_nix(old_rec.source.origin_ref,
+					    &new_toml, &new_len,
+					    item_err, sizeof(item_err));
+		} else {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_SKIPPED,
+						   local_names[i], old_ver, NULL,
+						   "unsupported importer");
+			rime_recipe_free(&old_rec);
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		if (r < 0) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_ERROR,
+						   local_names[i], old_ver, NULL,
+						   item_err[0] ? item_err : strerror(-r));
+			free(new_toml);
+			rime_recipe_free(&old_rec);
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		rime_recipe_init(&new_rec, RIME_RECIPE_CLI);
+		r = rime_recipe_load_string(new_toml, &new_rec,
+					    item_err, sizeof(item_err));
+		if (r < 0) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_ERROR,
+						   local_names[i], old_ver, NULL,
+						   item_err[0] ? item_err : strerror(-r));
+			rime_recipe_free(&new_rec);
+			free(new_toml);
+			rime_recipe_free(&old_rec);
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		new_ver = new_rec.package.upstream_version;
+
+		if (strcmp_nullable(old_rec.package.upstream_version,
+				    new_rec.package.upstream_version) != 0 ||
+		    strcmp_nullable(old_rec.source.sha256,
+				    new_rec.source.sha256) != 0) {
+			r = rime_fs_write_file_atomic(recipe_path, new_toml,
+						      new_len, 0644);
+			if (r < 0) {
+				ret = append_update_result(&results, &count, &cap,
+							   RIME_UPDATE_LOCAL,
+							   RIME_UPDATE_ERROR,
+							   local_names[i],
+							   old_ver, new_ver,
+							   strerror(-r));
+			} else {
+				ret = append_update_result(&results, &count, &cap,
+							   RIME_UPDATE_LOCAL,
+							   RIME_UPDATE_UPDATED,
+							   local_names[i],
+							   old_ver, new_ver,
+							   "updated");
+			}
+		} else {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_LOCAL,
+						   RIME_UPDATE_UP_TO_DATE,
+						   local_names[i],
+						   old_ver, new_ver,
+						   "up to date");
+		}
+
+		rime_recipe_free(&new_rec);
+		free(new_toml);
+		rime_recipe_free(&old_rec);
+		if (ret < 0)
+			goto out;
+	}
+
+	ret = rime_registry_list(paths, &entries, &remote_count, err, err_cap);
+	if (ret < 0)
+		goto out;
+
+	for (i = 0; i < remote_count; i++) {
+		char reg_err[256] = { 0 };
+		int r;
+
+		if (!entries[i].enabled) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_REMOTE,
+						   RIME_UPDATE_SKIPPED,
+						   entries[i].name, NULL, NULL,
+						   "disabled");
+			if (ret < 0)
+				goto out;
+			continue;
+		}
+
+		r = rime_registry_sync_remote(paths, entries[i].name,
+					      reg_err, sizeof(reg_err));
+		if (r < 0) {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_REMOTE,
+						   RIME_UPDATE_ERROR,
+						   entries[i].name, NULL, NULL,
+						   reg_err[0] ? reg_err : strerror(-r));
+		} else {
+			ret = append_update_result(&results, &count, &cap,
+						   RIME_UPDATE_REMOTE,
+						   RIME_UPDATE_UPDATED,
+						   entries[i].name, NULL, NULL,
+						   "synced");
+		}
+		if (ret < 0)
+			goto out;
+	}
+
+	*out_results = results;
+	*out_count = count;
+	results = NULL;
+	ret = 0;
+
+out:
+	rime_update_results_free(results, count);
+	rime_registry_entries_free(entries, remote_count);
+	rime_registry_local_list_free(local_names, local_count);
 	return ret;
 }

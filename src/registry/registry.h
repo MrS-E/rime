@@ -43,4 +43,31 @@ int rime_registry_resolve(const struct rime_paths *paths,
 			  char *out_recipe_path, size_t out_cap,
 			  char *err, size_t err_cap);
 
+enum rime_update_kind {
+	RIME_UPDATE_LOCAL = 0,
+	RIME_UPDATE_REMOTE = 1,
+};
+
+enum rime_update_status {
+	RIME_UPDATE_UP_TO_DATE = 0,
+	RIME_UPDATE_UPDATED = 1,
+	RIME_UPDATE_SKIPPED = 2,
+	RIME_UPDATE_ERROR = 3,
+};
+
+struct rime_update_result {
+	enum rime_update_kind kind;
+	enum rime_update_status status;
+	char *name;
+	char *old_version;
+	char *new_version;
+	char *message;
+};
+
+void rime_update_results_free(struct rime_update_result *results, size_t count);
+
+int rime_registry_update_all(const struct rime_paths *paths,
+			     struct rime_update_result **out_results,
+			     size_t *out_count, char *err, size_t err_cap);
+
 #endif /* RIME_REGISTRY_REGISTRY_H */
