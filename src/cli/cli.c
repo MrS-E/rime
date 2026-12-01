@@ -36,14 +36,16 @@ static void print_usage(FILE *out)
 		"Usage: rime <command> [options]\n"
 		"\n"
 		"Commands:\n"
-		"  install <recipe.toml> [--scope=user|global] [--force] [--no-quarantine]\n"
+		"  install <pkg|recipe.toml> [--scope=user|global] [--force] [--no-quarantine]\n"
 		"  remove <pkg> [--scope=user|global] [--force] [--zap]\n"
 		"  list [--scope=user|global] [--json]\n"
 		"  info <pkg> [--scope=user|global] [--json]\n"
 		"  outdated [<recipe.toml>...] [--scope=user|global] [--json]\n"
+		"  update [--scope=user|global] [--json]\n"
+		"  registry <add|remove|list> ... [--scope=user|global] [--json]\n"
 		"  gc [--scope=user|global] [--json]\n"
 		"  verify [--scope=user|global] [--json]\n"
-		"  import <brew-cask|brew-formula|nix> <target> [-o out.toml]\n"
+		"  import <brew-cask|brew-formula|nix> <target> [-o out.toml] [--scope=user|global]\n"
 		"\n"
 		"Options:\n"
 		"  --scope=user|global   Target scope (default: user)\n"
@@ -58,10 +60,11 @@ static void print_usage(FILE *out)
 static void print_import_usage(FILE *out)
 {
 	fprintf(out,
-		"Usage: rime import <brew-cask|brew-formula|nix> <target> [-o out.toml]\n"
+		"Usage: rime import <brew-cask|brew-formula|nix> <target> [-o out.toml] [--scope=user|global]\n"
 		"\n"
 		"Import Homebrew Cask or Formula metadata, or a local Nix expression,\n"
-		"as a draft canonical TOML recipe. Review all TODO comments before use.\n");
+		"as a draft canonical TOML recipe. Review all TODO comments before use.\n"
+		"When -o is omitted, the recipe is saved to the local registry.\n");
 }
 
 static int parse_scope_value(const char *val, enum rime_scope *out_scope)
@@ -1531,6 +1534,7 @@ out:
 static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 {
 	int ret = 0;
+	enum rime_scope scope = RIME_SCOPE_USER;
 	const char *kind = NULL;
 	const char *target = NULL;
 	const char *out_path = NULL;
@@ -1553,6 +1557,23 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 			out_path = argv[++i];
 		} else if (strncmp(argv[i], "-o=", 3) == 0) {
 			out_path = argv[i] + 3;
+		} else if (strncmp(argv[i], "--scope=", 8) == 0) {
+			if (parse_scope_value(argv[i] + 8, &scope) < 0) {
+				fprintf(err,
+					"rime import: invalid scope '%s' (expected user or global)\n",
+					argv[i] + 8);
+				ret = -EINVAL;
+				goto out;
+			}
+		} else if (strcmp(argv[i], "--scope") == 0) {
+			if (i + 1 >= argc ||
+			    parse_scope_value(argv[i + 1], &scope) < 0) {
+				fprintf(err,
+					"rime import: --scope requires 'user' or 'global'\n");
+				ret = -EINVAL;
+				goto out;
+			}
+			i++;
 		} else if (argv[i][0] == '-') {
 			fprintf(err, "rime import: unknown option '%s'\n",
 				argv[i]);
@@ -1666,11 +1687,344 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 			goto out_free;
 		}
 	} else {
-		fwrite(toml_buf, 1, toml_len, out);
+		struct rime_paths paths;
+		char reg_path[PATH_MAX];
+
+		ret = rime_paths_init(&paths, scope);
+		if (ret < 0) {
+			fprintf(err, "rime import: failed to init paths: %s\n",
+				strerror(-ret));
+			goto out_free;
+		}
+
+		ret = rime_paths_ensure_dirs(&paths);
+		if (ret < 0) {
+			fprintf(err,
+				"rime import: failed to create registry dirs: %s\n",
+				strerror(-ret));
+			goto out_free;
+		}
+
+		errbuf[0] = '\0';
+		ret = rime_registry_local_add(&paths, toml_buf, reg_path,
+					      sizeof(reg_path),
+					      errbuf, sizeof(errbuf));
+		if (ret < 0) {
+			fprintf(err, "rime import: %s\n",
+				errbuf[0] ? errbuf : strerror(-ret));
+			goto out_free;
+		}
+
+		fprintf(out, "Registered recipe: %s\n", reg_path);
 	}
 
 out_free:
 	free(toml_buf);
+out:
+	return ret;
+}
+
+static void print_registry_usage(FILE *out)
+{
+	fprintf(out,
+		"Usage:\n"
+		"  rime registry add <name> <url> [--scope=user|global]\n"
+		"  rime registry remove <name> [--scope=user|global]\n"
+		"  rime registry list [--scope=user|global] [--json]\n");
+}
+
+static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts;
+	const char *pos[4];
+	size_t n_pos = 0;
+	struct rime_paths paths;
+	char errbuf[256] = { 0 };
+
+	memset(&opts, 0, sizeof(opts));
+	opts.scope = RIME_SCOPE_USER;
+
+	ret = parse_common_flags(argc, argv, 2, &opts, pos, 4, &n_pos, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_registry_usage(out);
+		goto out;
+	}
+
+	if (n_pos == 0) {
+		print_registry_usage(err);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime registry: failed to init paths: %s\n",
+			strerror(-ret));
+		goto out;
+	}
+
+	ret = rime_paths_ensure_dirs(&paths);
+	if (ret < 0) {
+		fprintf(err, "rime registry: failed to create dirs: %s\n",
+			strerror(-ret));
+		goto out;
+	}
+
+	if (strcmp(pos[0], "add") == 0) {
+		if (n_pos != 3) {
+			fprintf(err,
+				"rime registry add: expected <name> <url>\n");
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = rime_registry_add(&paths, pos[1], pos[2],
+					errbuf, sizeof(errbuf));
+		if (ret < 0) {
+			fprintf(err, "rime registry add: %s\n",
+				errbuf[0] ? errbuf : strerror(-ret));
+			goto out;
+		}
+		fprintf(out, "Added registry '%s' (%s)\n", pos[1], pos[2]);
+	} else if (strcmp(pos[0], "remove") == 0) {
+		if (n_pos != 2) {
+			fprintf(err,
+				"rime registry remove: expected <name>\n");
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = rime_registry_remove(&paths, pos[1],
+					   errbuf, sizeof(errbuf));
+		if (ret < 0) {
+			fprintf(err, "rime registry remove: %s\n",
+				errbuf[0] ? errbuf : strerror(-ret));
+			goto out;
+		}
+		fprintf(out, "Removed registry '%s'\n", pos[1]);
+	} else if (strcmp(pos[0], "list") == 0) {
+		struct rime_registry_entry *entries = NULL;
+		size_t count = 0;
+		size_t i;
+
+		if (n_pos != 1) {
+			fprintf(err,
+				"rime registry list: unexpected arguments\n");
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = rime_registry_list(&paths, &entries, &count,
+					 errbuf, sizeof(errbuf));
+		if (ret < 0) {
+			fprintf(err, "rime registry list: %s\n",
+				errbuf[0] ? errbuf : strerror(-ret));
+			goto out;
+		}
+
+		if (opts.json) {
+			yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+			yyjson_mut_val *arr = doc ? yyjson_mut_arr(doc) : NULL;
+			char *json_str = NULL;
+
+			if (!doc || !arr) {
+				yyjson_mut_doc_free(doc);
+				rime_registry_entries_free(entries, count);
+				ret = -ENOMEM;
+				goto out;
+			}
+			yyjson_mut_doc_set_root(doc, arr);
+			for (i = 0; i < count; i++) {
+				yyjson_mut_val *obj = yyjson_mut_obj(doc);
+
+				if (!obj ||
+				    !yyjson_mut_obj_add_strcpy(doc, obj, "name",
+							       entries[i].name) ||
+				    !yyjson_mut_obj_add_strcpy(doc, obj, "url",
+							       entries[i].url) ||
+				    !yyjson_mut_obj_add_bool(doc, obj, "enabled",
+							     entries[i].enabled) ||
+				    !yyjson_mut_arr_append(arr, obj)) {
+					yyjson_mut_doc_free(doc);
+					rime_registry_entries_free(entries, count);
+					ret = -ENOMEM;
+					goto out;
+				}
+			}
+			json_str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+			yyjson_mut_doc_free(doc);
+			if (!json_str) {
+				rime_registry_entries_free(entries, count);
+				ret = -ENOMEM;
+				goto out;
+			}
+			fprintf(out, "%s\n", json_str);
+			free(json_str);
+		} else {
+			if (count == 0) {
+				fprintf(out, "No remote registries configured.\n");
+			} else {
+				for (i = 0; i < count; i++) {
+					fprintf(out, "%s\t%s\t%s\n",
+						entries[i].name,
+						entries[i].enabled ? "enabled" : "disabled",
+						entries[i].url);
+				}
+			}
+		}
+		rime_registry_entries_free(entries, count);
+	} else {
+		fprintf(err, "rime registry: unknown subcommand '%s'\n",
+			pos[0]);
+		print_registry_usage(err);
+		ret = -EINVAL;
+	}
+
+out:
+	return ret;
+}
+
+static const char *update_status_str(enum rime_update_status st)
+{
+	switch (st) {
+	case RIME_UPDATE_UP_TO_DATE:
+		return "up_to_date";
+	case RIME_UPDATE_UPDATED:
+		return "updated";
+	case RIME_UPDATE_SKIPPED:
+		return "skipped";
+	case RIME_UPDATE_ERROR:
+		return "error";
+	default:
+		return "unknown";
+	}
+}
+
+static int cmd_update(int argc, char **argv, FILE *out, FILE *err)
+{
+	int ret = 0;
+	struct cli_opts opts;
+	struct rime_paths paths;
+	struct rime_update_result *results = NULL;
+	size_t count = 0;
+	size_t i;
+	bool has_error = false;
+	char errbuf[256] = { 0 };
+
+	memset(&opts, 0, sizeof(opts));
+	opts.scope = RIME_SCOPE_USER;
+
+	ret = parse_common_flags(argc, argv, 2, &opts, NULL, 0, NULL, err);
+	if (ret < 0)
+		goto out;
+
+	if (opts.help) {
+		print_usage(out);
+		goto out;
+	}
+
+	ret = rime_paths_init(&paths, opts.scope);
+	if (ret < 0) {
+		fprintf(err, "rime update: failed to init paths: %s\n",
+			strerror(-ret));
+		goto out;
+	}
+
+	ret = rime_paths_ensure_dirs(&paths);
+	if (ret < 0) {
+		fprintf(err, "rime update: failed to create dirs: %s\n",
+			strerror(-ret));
+		goto out;
+	}
+
+	ret = rime_registry_update_all(&paths, &results, &count,
+				       errbuf, sizeof(errbuf));
+	if (ret < 0) {
+		fprintf(err, "rime update: %s\n",
+			errbuf[0] ? errbuf : strerror(-ret));
+		goto out;
+	}
+
+	for (i = 0; i < count; i++) {
+		if (results[i].status == RIME_UPDATE_ERROR)
+			has_error = true;
+	}
+
+	if (opts.json) {
+		yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+		yyjson_mut_val *arr = doc ? yyjson_mut_arr(doc) : NULL;
+		char *json_str = NULL;
+
+		if (!doc || !arr) {
+			yyjson_mut_doc_free(doc);
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		yyjson_mut_doc_set_root(doc, arr);
+
+		for (i = 0; i < count; i++) {
+			yyjson_mut_val *obj = yyjson_mut_obj(doc);
+			const char *kind_s = results[i].kind == RIME_UPDATE_LOCAL ?
+					     "local" : "remote";
+
+			if (!obj ||
+			    !yyjson_mut_obj_add_strcpy(doc, obj, "kind", kind_s) ||
+			    !yyjson_mut_obj_add_strcpy(doc, obj, "name",
+						       results[i].name ? results[i].name : "") ||
+			    !yyjson_mut_obj_add_strcpy(doc, obj, "status",
+						       update_status_str(results[i].status)) ||
+			    !json_add_str_or_null(doc, obj, "old_version",
+						  results[i].old_version) ||
+			    !json_add_str_or_null(doc, obj, "new_version",
+						  results[i].new_version) ||
+			    !json_add_str_or_null(doc, obj, "message",
+						  results[i].message) ||
+			    !yyjson_mut_arr_append(arr, obj)) {
+				yyjson_mut_doc_free(doc);
+				ret = -ENOMEM;
+				goto out_free;
+			}
+		}
+
+		json_str = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL);
+		yyjson_mut_doc_free(doc);
+		if (!json_str) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+		fprintf(out, "%s\n", json_str);
+		free(json_str);
+	} else {
+		if (count == 0) {
+			fprintf(out, "Nothing to update.\n");
+		} else {
+			for (i = 0; i < count; i++) {
+				const char *kind_s = results[i].kind == RIME_UPDATE_LOCAL ?
+						     "local" : "remote";
+
+				fprintf(out, "[%s] %s: %s",
+					kind_s,
+					results[i].name ? results[i].name : "",
+					update_status_str(results[i].status));
+				if (results[i].old_version && results[i].new_version &&
+				    results[i].status == RIME_UPDATE_UPDATED) {
+					fprintf(out, " (%s -> %s)",
+						results[i].old_version,
+						results[i].new_version);
+				} else if (results[i].message) {
+					fprintf(out, " (%s)", results[i].message);
+				}
+				fprintf(out, "\n");
+			}
+		}
+	}
+
+	if (has_error)
+		ret = -EIO;
+
+out_free:
+	rime_update_results_free(results, count);
 out:
 	return ret;
 }
@@ -1711,6 +2065,10 @@ int rime_cli_run(int argc, char **argv, FILE *out, FILE *err)
 		ret = cmd_verify(argc, argv, out, err);
 	} else if (strcmp(cmd, "outdated") == 0) {
 		ret = cmd_outdated(argc, argv, out, err);
+	} else if (strcmp(cmd, "update") == 0) {
+		ret = cmd_update(argc, argv, out, err);
+	} else if (strcmp(cmd, "registry") == 0) {
+		ret = cmd_registry(argc, argv, out, err);
 	} else if (strcmp(cmd, "import") == 0) {
 		ret = cmd_import(argc, argv, out, err);
 	} else {
