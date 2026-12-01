@@ -165,10 +165,16 @@ static int test_cli_registry_crud(const char *tmp_root)
 		CHECK(yyjson_is_arr(root));
 		CHECK(yyjson_arr_size(root) == 1);
 		item = yyjson_arr_get_first(root);
-		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(item, "name")),
-			     "official") == 0);
-		CHECK(strcmp(yyjson_get_str(yyjson_obj_get(item, "url")),
-			     "file:///tmp/nonexistent_reg") == 0);
+		{
+			const char *name = yyjson_get_str(
+				yyjson_obj_get(item, "name"));
+			const char *url = yyjson_get_str(
+				yyjson_obj_get(item, "url"));
+
+			CHECK(name && strcmp(name, "official") == 0);
+			CHECK(url && strcmp(url,
+					    "file:///tmp/nonexistent_reg") == 0);
+		}
 		CHECK(yyjson_get_bool(yyjson_obj_get(item, "enabled")) == true);
 		yyjson_doc_free(doc);
 		doc = NULL;
@@ -214,15 +220,23 @@ out:
 
 static int test_cli_import_and_update(const char *tmp_root)
 {
+	static const char remote_index_contents[] =
+		"{\"version\":1,\"packages\":[{\"name\":\"hello\",\"version\":\"9.9.9\",\"kind\":\"cli\",\"recipe_url\":\"recipes/hello.toml\"}]}\n";
 	int ret = 0;
 	char user_root[PATH_MAX], global_root[PATH_MAX], home_dir[PATH_MAX];
 	char work_dir[PATH_MAX], other_cwd[PATH_MAX];
-	char nix_file[PATH_MAX], out_file[PATH_MAX], local_recipe[PATH_MAX];
-	char remote_dir[PATH_MAX], remote_url[PATH_MAX + 16];
-	char remote_index[PATH_MAX];
+	char nix_file[PATH_MAX], canonical_nix_file[PATH_MAX];
+	char out_file[PATH_MAX], local_recipe[PATH_MAX];
+	char remote_dir[PATH_MAX], remote_recipes[PATH_MAX];
+	char remote_recipe[PATH_MAX], remote_url[PATH_MAX + 16];
+	char remote_index[PATH_MAX], remote_cache_recipe[PATH_MAX];
+	char remote_cache_index[PATH_MAX];
 	struct cli_out out = { 0 };
 	yyjson_doc *doc = NULL;
 	bool exists = false;
+	char *recipe_text = NULL;
+	char *cached_index = NULL;
+	size_t file_len = 0;
 
 	snprintf(user_root, sizeof(user_root), "%s/imp_user", tmp_root);
 	snprintf(global_root, sizeof(global_root), "%s/imp_global", tmp_root);
@@ -234,13 +248,21 @@ static int test_cli_import_and_update(const char *tmp_root)
 	snprintf(local_recipe, sizeof(local_recipe),
 		 "%s/registry/local/hello.toml", user_root);
 	snprintf(remote_dir, sizeof(remote_dir), "%s/imp_remote", tmp_root);
+	snprintf(remote_recipes, sizeof(remote_recipes), "%s/recipes",
+		 remote_dir);
+	snprintf(remote_recipe, sizeof(remote_recipe),
+		 "%s/hello.toml", remote_recipes);
 	snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
 	snprintf(remote_index, sizeof(remote_index), "%s/index.json", remote_dir);
+	snprintf(remote_cache_recipe, sizeof(remote_cache_recipe),
+		 "%s/cache/registries/localmock/recipes/hello.toml", user_root);
+	snprintf(remote_cache_index, sizeof(remote_cache_index),
+		 "%s/cache/registries/localmock/index.json", user_root);
 
 	CHECK(rime_fs_mkdir_p(home_dir, 0755) == 0);
 	CHECK(rime_fs_mkdir_p(work_dir, 0755) == 0);
 	CHECK(rime_fs_mkdir_p(other_cwd, 0755) == 0);
-	CHECK(rime_fs_mkdir_p(remote_dir, 0755) == 0);
+	CHECK(rime_fs_mkdir_p(remote_recipes, 0755) == 0);
 
 	{
 		static const char nix_v1[] =
@@ -249,16 +271,33 @@ static int test_cli_import_and_update(const char *tmp_root)
 			"  pname = \"hello\";\n"
 			"  version = \"1.0.0\";\n"
 			"  src = fetchurl {\n"
-			"    url = \"https://example.com/hello-1.0.0.tar.gz\";\n"
+			"    url = \"http://127.0.0.1:1/local-hello-1.0.0.tar.gz\";\n"
 			"    sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\";\n"
 			"  };\n"
 			"}\n";
-		static const char idx[] = "{\"version\":1,\"packages\":[]}\n";
-
+		static const char remote_recipe_text[] =
+			"[package]\n"
+			"name = \"hello\"\n"
+			"upstream_version = \"9.9.9\"\n"
+			"kind = \"cli\"\n"
+			"[source]\n"
+			"url = \"file:///nonexistent/remote-hello-9.9.9.tar.gz\"\n"
+			"sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+			"[build]\n"
+			"preset = \"make\"\n"
+			"[outputs]\n"
+			"bins = [\"hello\"]\n";
 		CHECK(rime_fs_write_file_atomic(nix_file, nix_v1,
 						strlen(nix_v1), 0644) == 0);
-		CHECK(rime_fs_write_file_atomic(remote_index, idx,
-						strlen(idx), 0644) == 0);
+		CHECK(realpath(nix_file, canonical_nix_file) != NULL);
+		CHECK(rime_fs_write_file_atomic(remote_recipe,
+						remote_recipe_text,
+						strlen(remote_recipe_text),
+						0644) == 0);
+		CHECK(rime_fs_write_file_atomic(remote_index,
+						remote_index_contents,
+						strlen(remote_index_contents),
+						0644) == 0);
 	}
 
 	/* import with -o writes explicit file and NOT local registry */
@@ -285,6 +324,21 @@ static int test_cli_import_and_update(const char *tmp_root)
 		CHECK(out.exit_code == 0);
 		cli_out_free(&out);
 		CHECK(rime_fs_exists(local_recipe, &exists) == 0 && exists);
+		CHECK(rime_fs_read_file(local_recipe, &recipe_text,
+					&file_len) == 0);
+		{
+			char expected_origin[PATH_MAX + 32];
+			int n = snprintf(expected_origin, sizeof(expected_origin),
+					 "origin_ref = \"%s\"", canonical_nix_file);
+
+			CHECK(n > 0 && (size_t)n < sizeof(expected_origin));
+			CHECK(strstr(recipe_text, "importer = \"nixpkgs\"") != NULL);
+			CHECK(strstr(recipe_text, expected_origin) != NULL);
+			CHECK(strstr(recipe_text,
+				     "http://127.0.0.1:1/local-hello-1.0.0.tar.gz") != NULL);
+		}
+		free(recipe_text);
+		recipe_text = NULL;
 	}
 
 	/* add remote registry */
@@ -299,6 +353,24 @@ static int test_cli_import_and_update(const char *tmp_root)
 		cli_out_free(&out);
 	}
 
+	/* Name install must prefer the imported local recipe over a remote duplicate. */
+	{
+		const char *argv[] = {
+			RIME_BIN_PATH, "install", "hello", NULL
+		};
+
+		CHECK(run_rime(argv, other_cwd, user_root, global_root,
+			       home_dir, &out) == 0);
+		CHECK(out.exit_code != 0);
+		CHECK(strstr(out.stderr_buf, "download failed") != NULL);
+		CHECK(strstr(out.stderr_buf,
+			     "http://127.0.0.1:1/local-hello-1.0.0.tar.gz") != NULL);
+		CHECK(strstr(out.stderr_buf,
+			     "file:///nonexistent/remote-hello-9.9.9.tar.gz") == NULL);
+		CHECK(rime_fs_exists(remote_cache_recipe, &exists) == 0 && !exists);
+		cli_out_free(&out);
+	}
+
 	/* bump nix_file version, then run `rime update --json` from other_cwd */
 	{
 		static const char nix_v2[] =
@@ -307,7 +379,7 @@ static int test_cli_import_and_update(const char *tmp_root)
 			"  pname = \"hello\";\n"
 			"  version = \"1.2.0\";\n"
 			"  src = fetchurl {\n"
-			"    url = \"https://example.com/hello-1.2.0.tar.gz\";\n"
+			"    url = \"http://127.0.0.1:1/local-hello-1.2.0.tar.gz\";\n"
 			"    sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\";\n"
 			"  };\n"
 			"}\n";
@@ -330,10 +402,22 @@ static int test_cli_import_and_update(const char *tmp_root)
 		yyjson_arr_foreach(root, idx, max, item) {
 			const char *name = yyjson_get_str(yyjson_obj_get(item, "name"));
 			const char *status = yyjson_get_str(yyjson_obj_get(item, "status"));
+
+			CHECK(name != NULL);
+			CHECK(status != NULL);
 			if (strcmp(name, "hello") == 0) {
 				CHECK(strcmp(status, "updated") == 0);
-				CHECK(strcmp(yyjson_get_str(yyjson_obj_get(item, "old_version")), "1.0.0") == 0);
-				CHECK(strcmp(yyjson_get_str(yyjson_obj_get(item, "new_version")), "1.2.0") == 0);
+				{
+					const char *old_version = yyjson_get_str(
+						yyjson_obj_get(item, "old_version"));
+					const char *new_version = yyjson_get_str(
+						yyjson_obj_get(item, "new_version"));
+
+					CHECK(old_version != NULL);
+					CHECK(new_version != NULL);
+					CHECK(strcmp(old_version, "1.0.0") == 0);
+					CHECK(strcmp(new_version, "1.2.0") == 0);
+				}
 				saw_hello = true;
 			} else if (strcmp(name, "localmock") == 0) {
 				CHECK(strcmp(status, "updated") == 0);
@@ -341,6 +425,18 @@ static int test_cli_import_and_update(const char *tmp_root)
 			}
 		}
 		CHECK(saw_hello && saw_remote);
+		CHECK(rime_fs_read_file(local_recipe, &recipe_text,
+					&file_len) == 0);
+		CHECK(strstr(recipe_text, "upstream_version = \"1.2.0\"") != NULL);
+		CHECK(strstr(recipe_text,
+			     "http://127.0.0.1:1/local-hello-1.2.0.tar.gz") != NULL);
+		free(recipe_text);
+		recipe_text = NULL;
+		CHECK(rime_fs_read_file(remote_cache_index, &cached_index,
+					&file_len) == 0);
+		CHECK(strcmp(cached_index, remote_index_contents) == 0);
+		free(cached_index);
+		cached_index = NULL;
 		yyjson_doc_free(doc);
 		doc = NULL;
 		cli_out_free(&out);
@@ -366,6 +462,9 @@ static int test_cli_import_and_update(const char *tmp_root)
 		yyjson_arr_foreach(root, idx, max, item) {
 			const char *name = yyjson_get_str(yyjson_obj_get(item, "name"));
 			const char *status = yyjson_get_str(yyjson_obj_get(item, "status"));
+
+			CHECK(name != NULL);
+			CHECK(status != NULL);
 			if (strcmp(name, "hello") == 0) {
 				CHECK(strcmp(status, "up_to_date") == 0);
 				saw_hello = true;
@@ -375,6 +474,11 @@ static int test_cli_import_and_update(const char *tmp_root)
 			}
 		}
 		CHECK(saw_hello && saw_remote_err);
+		CHECK(rime_fs_read_file(remote_cache_index, &cached_index,
+					&file_len) == 0);
+		CHECK(strcmp(cached_index, remote_index_contents) == 0);
+		free(cached_index);
+		cached_index = NULL;
 		yyjson_doc_free(doc);
 		doc = NULL;
 		cli_out_free(&out);
@@ -383,6 +487,8 @@ static int test_cli_import_and_update(const char *tmp_root)
 out:
 	if (doc)
 		yyjson_doc_free(doc);
+	free(recipe_text);
+	free(cached_index);
 	cli_out_free(&out);
 	return ret;
 }
@@ -393,7 +499,8 @@ static int test_cli_install_name_and_path(const char *tmp_root)
 	char user_root[PATH_MAX], global_root[PATH_MAX], home_dir[PATH_MAX];
 	char remote_dir[PATH_MAX], remote_recipes[PATH_MAX];
 	char remote_url[PATH_MAX + 16], index_path[PATH_MAX];
-	char recipe_path[PATH_MAX];
+	char recipe_path[PATH_MAX], recipe_cache_path[PATH_MAX];
+	bool exists = false;
 	struct cli_out out = { 0 };
 
 	snprintf(user_root, sizeof(user_root), "%s/inst_user", tmp_root);
@@ -404,6 +511,8 @@ static int test_cli_install_name_and_path(const char *tmp_root)
 	snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
 	snprintf(index_path, sizeof(index_path), "%s/index.json", remote_dir);
 	snprintf(recipe_path, sizeof(recipe_path), "%s/fakecli.toml", remote_recipes);
+	snprintf(recipe_cache_path, sizeof(recipe_cache_path),
+		 "%s/cache/registries/rem/recipes/fakecli.toml", user_root);
 
 	CHECK(rime_fs_mkdir_p(home_dir, 0755) == 0);
 	CHECK(rime_fs_mkdir_p(remote_recipes, 0755) == 0);
@@ -454,7 +563,10 @@ static int test_cli_install_name_and_path(const char *tmp_root)
 		CHECK(run_rime(argv, tmp_root, user_root, global_root,
 			       home_dir, &out) == 0);
 		CHECK(out.exit_code != 0);
-		CHECK(strstr(out.stderr_buf, "not found in registries") == NULL);
+		CHECK(strstr(out.stderr_buf, "download failed") != NULL);
+		CHECK(strstr(out.stderr_buf,
+			     "file:///nonexistent/fakecli-1.0.0.tar.gz") != NULL);
+		CHECK(rime_fs_exists(recipe_cache_path, &exists) == 0 && exists);
 		cli_out_free(&out);
 	}
 
@@ -466,7 +578,8 @@ static int test_cli_install_name_and_path(const char *tmp_root)
 		CHECK(run_rime(argv, tmp_root, user_root, global_root,
 			       home_dir, &out) == 0);
 		CHECK(out.exit_code != 0);
-		CHECK(strstr(out.stderr_buf, "no_such_pkg") != NULL);
+		CHECK(strstr(out.stderr_buf,
+			     "package 'no_such_pkg' not found in any registry") != NULL);
 		cli_out_free(&out);
 	}
 
@@ -478,7 +591,9 @@ static int test_cli_install_name_and_path(const char *tmp_root)
 		CHECK(run_rime(argv, tmp_root, user_root, global_root,
 			       home_dir, &out) == 0);
 		CHECK(out.exit_code != 0);
-		CHECK(strstr(out.stderr_buf, "not found in registries") == NULL);
+		CHECK(strstr(out.stderr_buf, "download failed") != NULL);
+		CHECK(strstr(out.stderr_buf,
+			     "file:///nonexistent/fakecli-1.0.0.tar.gz") != NULL);
 		cli_out_free(&out);
 	}
 
