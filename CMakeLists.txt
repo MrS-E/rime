@@ -136,3 +136,13 @@ target_compile_definitions(test_brew_importers PRIVATE
 target_link_libraries(test_brew_importers PRIVATE rime_core)
 add_dependencies(test_brew_importers rime)
 add_test(NAME test_brew_importers COMMAND test_brew_importers)
+
+add_executable(test_cli_registry tests/test_cli_registry.c)
+target_compile_options(test_cli_registry PRIVATE -Wall -Wextra)
+target_compile_definitions(test_cli_registry PRIVATE
+	RIME_BIN_PATH="$<TARGET_FILE:rime>"
+)
+target_link_libraries(test_cli_registry PRIVATE rime_core)
+add_dependencies(test_cli_registry rime)
+add_test(NAME test_cli_registry COMMAND test_cli_registry)
+set_tests_properties(test_cli_registry PROPERTIES TIMEOUT 30)
