@@ -1605,7 +1605,13 @@ static int cmd_import(int argc, char *const *argv, FILE *out, FILE *err)
 		ret = rime_import_brew_formula(target, &toml_buf, &toml_len,
 					       errbuf, sizeof(errbuf));
 	} else if (strcmp(kind, "nix") == 0) {
-		ret = rime_import_nix(target, &toml_buf, &toml_len,
+		char resolved_target[PATH_MAX];
+		const char *nix_target = target;
+
+		if (!out_path && realpath(target, resolved_target) != NULL)
+			nix_target = resolved_target;
+
+		ret = rime_import_nix(nix_target, &toml_buf, &toml_len,
 				      errbuf, sizeof(errbuf));
 	} else {
 		fprintf(err, "rime import: unknown importer '%s'\n", kind);
@@ -1775,6 +1781,12 @@ static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
 	}
 
 	if (strcmp(pos[0], "add") == 0) {
+		if (opts.json) {
+			fprintf(err,
+				"rime registry add: --json is only supported for 'list'\n");
+			ret = -EINVAL;
+			goto out;
+		}
 		if (n_pos != 3) {
 			fprintf(err,
 				"rime registry add: expected <name> <url>\n");
@@ -1790,6 +1802,12 @@ static int cmd_registry(int argc, char **argv, FILE *out, FILE *err)
 		}
 		fprintf(out, "Added registry '%s' (%s)\n", pos[1], pos[2]);
 	} else if (strcmp(pos[0], "remove") == 0) {
+		if (opts.json) {
+			fprintf(err,
+				"rime registry remove: --json is only supported for 'list'\n");
+			ret = -EINVAL;
+			goto out;
+		}
 		if (n_pos != 2) {
 			fprintf(err,
 				"rime registry remove: expected <name>\n");
