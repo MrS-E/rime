@@ -52,6 +52,7 @@ add_library(rime_core STATIC
 	src/import/brew_cask.c
 	src/import/brew_formula.c
 	src/import/nix_ast.c
+	src/registry/registry.c
 	src/cli/cli.c
 )
 target_include_directories(rime_core PUBLIC

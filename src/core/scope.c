@@ -158,6 +158,28 @@ int rime_paths_init(struct rime_paths *out, enum rime_scope scope)
 
 	ret = join_path(out->cache_dir, sizeof(out->cache_dir),
 			out->prefix, "cache");
+	if (ret < 0)
+		goto out;
+
+	ret = join_path(out->registry_dir, sizeof(out->registry_dir),
+			out->prefix, "registry");
+	if (ret < 0)
+		goto out;
+
+	ret = join_path(out->local_registry_dir,
+			sizeof(out->local_registry_dir),
+			out->registry_dir, "local");
+	if (ret < 0)
+		goto out;
+
+	ret = join_path(out->registries_conf, sizeof(out->registries_conf),
+			out->registry_dir, "registries.toml");
+	if (ret < 0)
+		goto out;
+
+	ret = join_path(out->registry_cache_dir,
+			sizeof(out->registry_cache_dir),
+			out->cache_dir, "registries");
 out:
 	return ret;
 }
@@ -192,6 +214,18 @@ int rime_paths_ensure_dirs(const struct rime_paths *paths)
 		goto out;
 
 	ret = rime_fs_mkdir_p(paths->apps_dir, 0755);
+	if (ret < 0)
+		goto out;
+
+	ret = rime_fs_mkdir_p(paths->registry_dir, 0755);
+	if (ret < 0)
+		goto out;
+
+	ret = rime_fs_mkdir_p(paths->local_registry_dir, 0755);
+	if (ret < 0)
+		goto out;
+
+	ret = rime_fs_mkdir_p(paths->registry_cache_dir, 0755);
 out:
 	return ret;
 }

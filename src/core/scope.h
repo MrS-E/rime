@@ -17,6 +17,10 @@ struct rime_paths {
 	char db_path[PATH_MAX];		/* <prefix>/var/rime.sqlite */
 	char cache_dir[PATH_MAX];	/* <prefix>/cache */
 	char apps_dir[PATH_MAX];	/* ~/Applications or /Applications */
+	char registry_dir[PATH_MAX];	/* <prefix>/registry */
+	char local_registry_dir[PATH_MAX]; /* <prefix>/registry/local */
+	char registries_conf[PATH_MAX];	/* <prefix>/registry/registries.toml */
+	char registry_cache_dir[PATH_MAX]; /* <prefix>/cache/registries */
 };
 
 int rime_paths_init(struct rime_paths *out, enum rime_scope scope);

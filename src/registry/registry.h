@@ -1,0 +1,46 @@
+#ifndef RIME_REGISTRY_REGISTRY_H
+#define RIME_REGISTRY_REGISTRY_H
+
+#include "core/scope.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+
+struct rime_registry_entry {
+	char *name;
+	char *url;
+	bool enabled;
+};
+
+void rime_registry_entries_free(struct rime_registry_entry *entries,
+				size_t count);
+
+int rime_registry_list(const struct rime_paths *paths,
+		       struct rime_registry_entry **out_entries,
+		       size_t *out_count, char *err, size_t err_cap);
+
+int rime_registry_add(const struct rime_paths *paths, const char *name,
+		      const char *url, char *err, size_t err_cap);
+
+int rime_registry_remove(const struct rime_paths *paths, const char *name,
+			 char *err, size_t err_cap);
+
+int rime_registry_local_add(const struct rime_paths *paths,
+			    const char *toml_text, char *out_path,
+			    size_t out_cap, char *err, size_t err_cap);
+
+int rime_registry_local_list(const struct rime_paths *paths, char ***out_names,
+			     size_t *out_count, char *err, size_t err_cap);
+
+void rime_registry_local_list_free(char **names, size_t count);
+
+int rime_registry_sync_remote(const struct rime_paths *paths,
+			      const char *registry_name,
+			      char *err, size_t err_cap);
+
+int rime_registry_resolve(const struct rime_paths *paths,
+			  const char *pkg_name,
+			  char *out_recipe_path, size_t out_cap,
+			  char *err, size_t err_cap);
+
+#endif /* RIME_REGISTRY_REGISTRY_H */
