@@ -24,6 +24,23 @@ Cask installs extract `.dmg`/`.zip`/`.tar.*` archives, read `CFBundleIdentifier`
 
 `rime import brew-cask`, `rime import brew-formula` (source-only, ignoring bottles), and `rime import nix` (`tree-sitter-nix` AST extraction) emit canonical `.toml` recipes without any runtime dependency on Ruby, Python, or Nix.
 
+## Installing rime
+
+Build a release binary (requires CMake 4.4+ and Apple Command Line Tools) and copy it into a directory on your `PATH`:
+
+```bash
+cmake -S . -B cmake-build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build cmake-build-release -j8
+sudo install -m 755 cmake-build-release/rime /usr/local/bin/rime
+```
+
+To install without `sudo`, place it in `~/.local/bin` instead (ensure `~/.local/bin` is on your `PATH`):
+
+```bash
+mkdir -p ~/.local/bin
+install -m 755 cmake-build-release/rime ~/.local/bin/rime
+```
+
 ## How-to
 
 ### 1. Configure package registries
