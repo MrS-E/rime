@@ -574,7 +574,7 @@ static int test_end_to_end_cli_build_verify_and_gc(const char *tmp_root,
 	/* Install hello_foo -> automatically builds/installs libbar & libfoo */
 	{
 		const char *const argv[] = {
-			RIME_BIN_PATH, "install", hello_recipe, NULL
+			RIME_BIN_PATH, "install", "-y", hello_recipe, NULL
 		};
 		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
 		if (res.exit_code != 0)
@@ -944,7 +944,7 @@ static int test_audit_rejects_stray_link_and_undeclared_dyn(
 
 	{
 		const char *const argv[] = {
-			RIME_BIN_PATH, "install", sneaky_recipe, NULL
+			RIME_BIN_PATH, "install", "-y", sneaky_recipe, NULL
 		};
 		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
 		CHECK(res.exit_code == 1);
@@ -1213,7 +1213,7 @@ static int test_universal_conflict_verify_fail_and_cmake_preset(
 
 	{
 		const char *const argv[] = {
-			RIME_BIN_PATH, "install", rec_capp, NULL
+			RIME_BIN_PATH, "install", "-y", rec_capp, NULL
 		};
 		CHECK(run_cmd(argv, NULL, user_root, global_root, &res) == 0);
 		if (res.exit_code != 0)

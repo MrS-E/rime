@@ -25,6 +25,7 @@ struct cli_opts {
 	const char *type_str;
 	bool json;
 	bool force;
+	bool yes;
 	bool zap;
 	bool no_quarantine;
 	bool help;
@@ -37,7 +38,7 @@ static void print_usage(FILE *out)
 		"Usage: rime <command> [options]\n"
 		"\n"
 		"Commands:\n"
-		"  install <pkg|recipe.toml> [--scope=user|global] [--force] [--no-quarantine]\n"
+		"  install <pkg|recipe.toml> [--scope=user|global] [--force] [--no-quarantine] [-y|--yes]\n"
 		"  remove <pkg> [--scope=user|global] [--force] [--zap]\n"
 		"  list [--scope=user|global] [--json]\n"
 		"  info <pkg> [--scope=user|global] [--json]\n"
@@ -51,6 +52,7 @@ static void print_usage(FILE *out)
 		"Options:\n"
 		"  --scope=user|global   Target scope (default: user)\n"
 		"  --force               Force overwrite, cross-scope override, or removal\n"
+		"  -y, --yes             Assume yes to installation prompts\n"
 		"  --zap                 Remove cask data/preferences paths on remove\n"
 		"  --no-quarantine       Skip setting com.apple.quarantine on installed .app\n"
 		"  --json                Emit machine-readable JSON output\n"
@@ -101,6 +103,9 @@ static int parse_common_flags(int argc, char **argv, int start_idx,
 			opts->json = true;
 		} else if (strcmp(arg, "--force") == 0) {
 			opts->force = true;
+		} else if (strcmp(arg, "-y") == 0 ||
+			   strcmp(arg, "--yes") == 0) {
+			opts->yes = true;
 		} else if (strcmp(arg, "--zap") == 0) {
 			opts->zap = true;
 		} else if (strcmp(arg, "--no-quarantine") == 0) {
@@ -922,6 +927,221 @@ out:
 	return ret;
 }
 
+struct install_plan_item {
+	char *name;
+	char *version;
+	char *recipe_path;
+	bool is_root;
+};
+
+struct install_plan {
+	struct install_plan_item *items;
+	size_t count;
+	size_t cap;
+	char **visiting;
+	size_t n_visiting;
+};
+
+static void install_plan_free(struct install_plan *plan)
+{
+	size_t i;
+
+	if (!plan)
+		return;
+	for (i = 0; i < plan->count; i++) {
+		free(plan->items[i].name);
+		free(plan->items[i].version);
+		free(plan->items[i].recipe_path);
+	}
+	free(plan->items);
+	for (i = 0; i < plan->n_visiting; i++)
+		free(plan->visiting[i]);
+	free(plan->visiting);
+	memset(plan, 0, sizeof(*plan));
+}
+
+static bool install_plan_has(const struct install_plan *plan, const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < plan->count; i++) {
+		if (strcmp(plan->items[i].name, name) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool install_plan_is_visiting(const struct install_plan *plan,
+				     const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < plan->n_visiting; i++) {
+		if (strcmp(plan->visiting[i], name) == 0)
+			return true;
+	}
+	return false;
+}
+
+static int install_plan_add(struct install_plan *plan, const char *name,
+			    const char *version, const char *recipe_path,
+			    bool is_root)
+{
+	struct install_plan_item *tmp;
+	size_t new_cap;
+
+	if (plan->count == plan->cap) {
+		new_cap = plan->cap ? plan->cap * 2 : 8;
+		tmp = realloc(plan->items, new_cap * sizeof(*tmp));
+		if (!tmp)
+			return -ENOMEM;
+		plan->items = tmp;
+		plan->cap = new_cap;
+	}
+
+	plan->items[plan->count].name = strdup(name);
+	plan->items[plan->count].version = strdup(version ? version : "");
+	plan->items[plan->count].recipe_path = strdup(recipe_path);
+	plan->items[plan->count].is_root = is_root;
+	if (!plan->items[plan->count].name ||
+	    !plan->items[plan->count].version ||
+	    !plan->items[plan->count].recipe_path) {
+		free(plan->items[plan->count].name);
+		free(plan->items[plan->count].version);
+		free(plan->items[plan->count].recipe_path);
+		return -ENOMEM;
+	}
+	plan->count++;
+	return 0;
+}
+
+static bool pkg_is_installed(const struct rime_db_package *installed,
+			     size_t n_installed, const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < n_installed; i++) {
+		if (installed[i].name && strcmp(installed[i].name, name) == 0)
+			return true;
+	}
+	return false;
+}
+
+static int resolve_recipe_deps_dfs(const struct rime_paths *paths,
+				   const struct rime_recipe *rec,
+				   const char *recipe_path,
+				   bool is_root,
+				   const struct rime_db_package *installed,
+				   size_t n_installed,
+				   struct install_plan *plan,
+				   char *err_buf, size_t err_cap)
+{
+	int ret = 0;
+	const struct rime_str_list *lists[3];
+	size_t li;
+	size_t i;
+	char **tmp_vis;
+	char *vis_copy;
+
+	if (install_plan_has(plan, rec->package.name))
+		return 0;
+	if (install_plan_is_visiting(plan, rec->package.name)) {
+		snprintf(err_buf, err_cap,
+			 "dependency cycle detected involving '%s'",
+			 rec->package.name);
+		return -ELOOP;
+	}
+
+	vis_copy = strdup(rec->package.name);
+	if (!vis_copy)
+		return -ENOMEM;
+	tmp_vis = realloc(plan->visiting,
+			  (plan->n_visiting + 1) * sizeof(*tmp_vis));
+	if (!tmp_vis) {
+		free(vis_copy);
+		return -ENOMEM;
+	}
+	plan->visiting = tmp_vis;
+	plan->visiting[plan->n_visiting++] = vis_copy;
+
+	if (rec->package.kind == RIME_RECIPE_CLI) {
+		lists[0] = &rec->u.cli.deps.build;
+		lists[1] = &rec->u.cli.deps.static_deps;
+		lists[2] = &rec->u.cli.deps.dynamic;
+
+		for (li = 0; li < 3; li++) {
+			for (i = 0; i < lists[li]->count; i++) {
+				const char *dep_name = lists[li]->items[i];
+				char dep_path[PATH_MAX];
+				struct rime_recipe dep_rec;
+				const char *slash = strrchr(recipe_path, '/');
+				bool found_sibling = false;
+
+				if (!dep_name || !dep_name[0])
+					continue;
+				if (pkg_is_installed(installed, n_installed,
+						     dep_name))
+					continue;
+				if (install_plan_has(plan, dep_name))
+					continue;
+
+				if (slash) {
+					size_t dir_len =
+						(size_t)(slash - recipe_path);
+					struct stat st;
+
+					if (dir_len + 1 + strlen(dep_name) + 6 <=
+					    sizeof(dep_path)) {
+						snprintf(dep_path,
+							 sizeof(dep_path),
+							 "%.*s/%s.toml",
+							 (int)dir_len,
+							 recipe_path, dep_name);
+						if (stat(dep_path, &st) == 0 &&
+						    S_ISREG(st.st_mode))
+							found_sibling = true;
+					}
+				}
+
+				if (!found_sibling) {
+					ret = rime_registry_resolve(
+						paths, dep_name, dep_path,
+						sizeof(dep_path), err_buf,
+						err_cap);
+					if (ret < 0)
+						goto out_pop;
+				}
+
+				rime_recipe_init(&dep_rec, RIME_RECIPE_CLI);
+				ret = rime_recipe_load_file(dep_path, &dep_rec,
+							    err_buf, err_cap);
+				if (ret < 0) {
+					rime_recipe_free(&dep_rec);
+					goto out_pop;
+				}
+
+				ret = resolve_recipe_deps_dfs(paths, &dep_rec,
+							      dep_path, false,
+							      installed,
+							      n_installed,
+							      plan, err_buf,
+							      err_cap);
+				rime_recipe_free(&dep_rec);
+				if (ret < 0)
+					goto out_pop;
+			}
+		}
+	}
+
+	ret = install_plan_add(plan, rec->package.name,
+			       rec->package.upstream_version,
+			       recipe_path, is_root);
+
+out_pop:
+	free(plan->visiting[--plan->n_visiting]);
+	return ret;
+}
+
 static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 {
 	int ret = 0;
@@ -1001,23 +1221,124 @@ static int cmd_install(int argc, char **argv, FILE *out, FILE *err)
 						    opts.force,
 						    opts.no_quarantine,
 						    err_buf, sizeof(err_buf));
+		if (ret < 0) {
+			fprintf(err, "rime: install failed: %s\n",
+				err_buf[0] ? err_buf : strerror(-ret));
+			goto out;
+		}
 	} else {
-		rime_recipe_free(&rec);
+		struct rime_db *db = NULL;
+		struct rime_db_package *installed = NULL;
+		size_t n_installed = 0;
+		struct install_plan plan = { 0 };
+		size_t i;
+
 		if (opts.no_quarantine) {
+			rime_recipe_free(&rec);
 			fprintf(err,
 				"rime: --no-quarantine is only valid for cask recipes\n");
 			ret = -EINVAL;
 			goto out;
 		}
-		ret = rime_store_install_recipe_file(&paths, recipe_path,
-						     opts.force,
-						     err_buf, sizeof(err_buf));
-	}
 
-	if (ret < 0) {
-		fprintf(err, "rime: install failed: %s\n",
-			err_buf[0] ? err_buf : strerror(-ret));
-		goto out;
+		if (rime_db_open(&db, paths.db_path, true) == 0) {
+			(void)rime_db_list_packages(db, &installed,
+						    &n_installed);
+			rime_db_close(db);
+			db = NULL;
+		}
+
+		ret = resolve_recipe_deps_dfs(&paths, &rec, recipe_path, true,
+					      installed, n_installed, &plan,
+					      err_buf, sizeof(err_buf));
+		rime_recipe_free(&rec);
+		rime_db_package_list_free(installed, n_installed);
+
+		if (ret < 0) {
+			install_plan_free(&plan);
+			fprintf(err, "rime: install failed: %s\n",
+				err_buf[0] ? err_buf : strerror(-ret));
+			goto out;
+		}
+
+		if (plan.count > 1) {
+			fprintf(out, "Packages to install (%zu):\n",
+				plan.count);
+			for (i = 0; i < plan.count; i++) {
+				fprintf(out, "  %s %s%s\n",
+					plan.items[i].name,
+					plan.items[i].version[0] ?
+						plan.items[i].version : "",
+					plan.items[i].is_root ? "" :
+						" (dependency)");
+			}
+			if (!opts.yes) {
+				char answer[32] = { 0 };
+				char *p;
+
+				fprintf(out,
+					"Proceed with installation? [y/N] ");
+				fflush(out);
+				if (!fgets(answer, sizeof(answer), stdin)) {
+					fprintf(out, "Installation aborted.\n");
+					install_plan_free(&plan);
+					ret = 0;
+					goto out;
+				}
+				p = answer;
+				while (*p == ' ' || *p == '\t')
+					p++;
+				if (*p != 'y' && *p != 'Y') {
+					fprintf(out, "Installation aborted.\n");
+					install_plan_free(&plan);
+					ret = 0;
+					goto out;
+				}
+			}
+		}
+
+		for (i = 0; i < plan.count; i++) {
+			ret = rime_store_install_recipe_file(
+				&paths, plan.items[i].recipe_path, opts.force,
+				err_buf, sizeof(err_buf));
+			if (ret < 0) {
+				fprintf(err, "rime: install failed: %s\n",
+					err_buf[0] ? err_buf : strerror(-ret));
+				install_plan_free(&plan);
+				goto out;
+			}
+			if (!plan.items[i].is_root) {
+				struct rime_db *dep_db = NULL;
+				struct rime_db_package *pkgs = NULL;
+				size_t n_pkgs = 0;
+				size_t j;
+
+				if (rime_db_open(&dep_db, paths.db_path,
+						 false) == 0) {
+					if (rime_db_list_packages(dep_db, &pkgs,
+								  &n_pkgs) ==
+					    0) {
+						for (j = 0; j < n_pkgs; j++) {
+							if (pkgs[j].name &&
+							    strcmp(pkgs[j].name,
+								   plan.items[i]
+									   .name) ==
+								    0) {
+								(void)rime_db_set_installed_on_request(
+									dep_db,
+									pkgs[j].store_id,
+									false);
+								break;
+							}
+						}
+						rime_db_package_list_free(
+							pkgs, n_pkgs);
+					}
+					rime_db_close(dep_db);
+				}
+			}
+		}
+		install_plan_free(&plan);
 	}
 
 	fprintf(out, "Installed '%s' in %s scope\n",
