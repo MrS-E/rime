@@ -194,22 +194,28 @@ out:
 	return ret;
 }
 
-static int push_json_str_or_arr(struct rime_str_list *list, yyjson_val *val)
+static int push_json_str_or_arr_filtered(struct rime_str_list *list,
+					 yyjson_val *val, bool skip_wildcards)
 {
 	int ret = 0;
 	size_t idx;
 	size_t max;
 	yyjson_val *item;
+	const char *s;
 
 	if (!val)
 		goto out;
 	if (yyjson_is_str(val)) {
-		ret = rime_str_list_push(list, yyjson_get_str(val));
+		s = yyjson_get_str(val);
+		if (!skip_wildcards || strpbrk(s, "*?[") == NULL)
+			ret = rime_str_list_push(list, s);
 	} else if (yyjson_is_arr(val)) {
 		yyjson_arr_foreach(val, idx, max, item) {
 			if (yyjson_is_str(item)) {
-				ret = rime_str_list_push(list,
-							 yyjson_get_str(item));
+				s = yyjson_get_str(item);
+				if (skip_wildcards && strpbrk(s, "*?[") != NULL)
+					continue;
+				ret = rime_str_list_push(list, s);
 				if (ret != 0)
 					goto out;
 			}
@@ -217,6 +223,11 @@ static int push_json_str_or_arr(struct rime_str_list *list, yyjson_val *val)
 	}
 out:
 	return ret;
+}
+
+static int push_json_str_or_arr(struct rime_str_list *list, yyjson_val *val)
+{
+	return push_json_str_or_arr_filtered(list, val, false);
 }
 
 static int replace_str_item(struct rime_str_list *list, size_t idx,
@@ -438,9 +449,10 @@ static int parse_artifacts(yyjson_val *artifacts, struct rime_recipe *recipe,
 					&recipe->u.cask.pkgutil_ids,
 					yyjson_obj_get(uitem, "pkgutil"));
 				if (ret == 0)
-					ret = push_json_str_or_arr(
+					ret = push_json_str_or_arr_filtered(
 						&recipe->u.cask.delete_paths,
-						yyjson_obj_get(uitem, "delete"));
+						yyjson_obj_get(uitem, "delete"),
+						true);
 				if (ret != 0)
 					goto out;
 				if (yyjson_obj_get(uitem, "quit") ||
@@ -463,16 +475,19 @@ static int parse_artifacts(yyjson_val *artifacts, struct rime_recipe *recipe,
 			yyjson_arr_foreach(v, zidx, zmax, zitem) {
 				if (!yyjson_is_obj(zitem))
 					continue;
-				ret = push_json_str_or_arr(&recipe->u.cask.zap,
-							   yyjson_obj_get(zitem, "trash"));
+				ret = push_json_str_or_arr_filtered(
+					&recipe->u.cask.zap,
+					yyjson_obj_get(zitem, "trash"), true);
 				if (ret == 0)
-					ret = push_json_str_or_arr(
+					ret = push_json_str_or_arr_filtered(
 						&recipe->u.cask.zap,
-						yyjson_obj_get(zitem, "rmdir"));
+						yyjson_obj_get(zitem, "rmdir"),
+						true);
 				if (ret == 0)
-					ret = push_json_str_or_arr(
+					ret = push_json_str_or_arr_filtered(
 						&recipe->u.cask.zap,
-						yyjson_obj_get(zitem, "delete"));
+						yyjson_obj_get(zitem, "delete"),
+						true);
 				if (ret != 0)
 					goto out;
 			}

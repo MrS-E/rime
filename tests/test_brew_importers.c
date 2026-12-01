@@ -98,7 +98,9 @@ static int test_visual_studio_code_cask(void)
 		     "Contents/Resources/app/bin/code") == 0);
 	CHECK(strcmp(recipe.u.cask.binaries.items[1],
 		     "Contents/Resources/app/bin/code-tunnel") == 0);
-	CHECK(recipe.u.cask.zap.count == 10);
+	CHECK(recipe.u.cask.zap.count == 8);
+	for (size_t i = 0; i < recipe.u.cask.zap.count; i++)
+		CHECK(strpbrk(recipe.u.cask.zap.items[i], "*?[") == NULL);
 
 out:
 	if (recipe_loaded)
