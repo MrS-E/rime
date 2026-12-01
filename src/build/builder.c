@@ -648,9 +648,51 @@ static int run_make_preset(const struct rime_build_opts *opts,
 	int ret = 0;
 	const struct rime_recipe_build *bld = &opts->recipe->u.cli.build;
 	char prefix_arg[PATH_MAX + 16];
+	char cfg_path[PATH_MAX];
+	char mk_path[PATH_MAX];
+	struct stat st;
+	bool has_makefile = false;
+	bool used_configure = false;
 	const char **argv = NULL;
 	size_t idx = 0;
 	size_t i;
+
+	snprintf(mk_path, sizeof(mk_path), "%s/Makefile", cwd);
+	if (stat(mk_path, &st) == 0 && S_ISREG(st.st_mode))
+		has_makefile = true;
+	if (!has_makefile) {
+		snprintf(mk_path, sizeof(mk_path), "%s/makefile", cwd);
+		if (stat(mk_path, &st) == 0 && S_ISREG(st.st_mode))
+			has_makefile = true;
+	}
+	if (!has_makefile) {
+		snprintf(mk_path, sizeof(mk_path), "%s/GNUmakefile", cwd);
+		if (stat(mk_path, &st) == 0 && S_ISREG(st.st_mode)) {
+			snprintf(cfg_path, sizeof(cfg_path), "%s/configure", cwd);
+			if (stat(cfg_path, &st) != 0 || !S_ISREG(st.st_mode))
+				has_makefile = true;
+		}
+	}
+
+	if (!has_makefile) {
+		snprintf(cfg_path, sizeof(cfg_path), "%s/configure", cwd);
+		if (stat(cfg_path, &st) == 0 && S_ISREG(st.st_mode)) {
+			char cfg_prefix[PATH_MAX + 16];
+			const char *cfg_argv[3];
+
+			snprintf(cfg_prefix, sizeof(cfg_prefix), "--prefix=%s",
+				 opts->staging_dir);
+			cfg_argv[0] = "./configure";
+			cfg_argv[1] = cfg_prefix;
+			cfg_argv[2] = NULL;
+
+			ret = run_in_build_env(cfg_argv, true, cwd, env,
+					       "configure", err, err_cap);
+			if (ret < 0)
+				goto out;
+			used_configure = true;
+		}
+	}
 
 	snprintf(prefix_arg, sizeof(prefix_arg), "PREFIX=%s",
 		 opts->staging_dir);
@@ -661,7 +703,8 @@ static int run_make_preset(const struct rime_build_opts *opts,
 		goto out;
 	}
 	argv[idx++] = "make";
-	argv[idx++] = prefix_arg;
+	if (!used_configure)
+		argv[idx++] = prefix_arg;
 	for (i = 0; i < bld->flags.count; i++)
 		argv[idx++] = bld->flags.items[i];
 	argv[idx] = NULL;
@@ -673,9 +716,14 @@ static int run_make_preset(const struct rime_build_opts *opts,
 		goto out;
 
 	if (!bld->install) {
-		const char *const inst_argv[] = {
-			"make", prefix_arg, "install", NULL
-		};
+		const char *inst_argv[4];
+		size_t inst_idx = 0;
+
+		inst_argv[inst_idx++] = "make";
+		if (!used_configure)
+			inst_argv[inst_idx++] = prefix_arg;
+		inst_argv[inst_idx++] = "install";
+		inst_argv[inst_idx] = NULL;
 
 		ret = run_in_build_env(inst_argv, true, cwd, env,
 				       "make install", err, err_cap);
